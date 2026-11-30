@@ -16,7 +16,6 @@ import {
   hostRunSafetyRecord,
   intentHostRunManifest,
   parseHostRunManifest,
-  plannerHostRunCopy,
   parseHostRunReviewAnswer,
   parseHostRunStatus,
   verifyHostRunFindings,
@@ -514,14 +513,6 @@ describe("host-run manifest from the trusted intent", () => {
     expect(() => intentHostRunManifest(fittedIntent.replace("cockpit-host-run/v1", "cockpit-host-run/v2"))).toThrow('unsupported host-run manifest version: field version must be "cockpit-host-run/v1", got "cockpit-host-run/v2"');
   });
 
-  it("compares the planner's copy only as evidence", () => {
-    const block = fittedIntent.slice(fittedIntent.indexOf("```host-run"));
-    expect(plannerHostRunCopy(block, expected)).toBe("identical");
-    expect(plannerHostRunCopy("```host-run\n" + JSON.stringify(fitted, null, 2) + "\n```", expected)).toBe("identical");
-    expect(plannerHostRunCopy(block.replace("{{.Names}}", "{{.ID}}"), expected)).toBe("differs");
-    expect(plannerHostRunCopy(block.replace('\\"$(dpkg --audit)\\"', '"$(dpkg --audit)"'), expected)).toMatch(/^invalid \(host-run manifest is not valid JSON: .+\)$/);
-    expect(plannerHostRunCopy("## Plan\nnothing", expected)).toBe("absent");
-  });
 });
 
 // X2 by effect (Jochen, 16.11.2026, card t_befe7fc7): the doorkeeper judges a

@@ -179,7 +179,9 @@ CLI), gilt 0, also das alte Verhalten.
   nie aus einem älteren Ausgabe-Stand (Freigabe-Pfad, Weiterverfolgen nach Neustart). Rollen-Schlüssel:
   `planner`, `research`, `safety` (Plan-Sicherheitsprüfung), `doorkeeper` (Türsteher der Host-Tür),
   `update-review` (Pre-install-Review; mehrere Durchgänge zählen als einer, ein NOTBETRIEB in irgendeinem
-  bleibt stehen), `runner` (seit 15.11.2026), `verifier`. Die Plan-Sicherheitsprüfung trägt den Motor zusätzlich in `safety.details.engine`,
+  bleibt stehen), `runner` (seit 15.11.2026), `verifier`. Trägt der Intent ein host-run-Manifest, plant
+  niemand (seit 30.11.2026, Karte t_8156d81e, `host-run.md` Abschnitt 5): dann gibt es keinen
+  `planner`-Eintrag. Die Plan-Sicherheitsprüfung trägt den Motor zusätzlich in `safety.details.engine`,
   auch wenn sie scheitert (Antwort unlesbar oder Claude und Rückfall gescheitert).
 - Sicherheitsarbeit wird nie wegen des Abo-Limits geparkt: Ist das Fenster voll, prüft DeepSeek als
   NOTBETRIEB, statt dass der Job wartet. Eine Zeitüberschreitung des Türstehers ist dagegen „review

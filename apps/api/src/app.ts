@@ -114,7 +114,6 @@ import {
   hostRunSafetyRecord,
   intentHostRunManifest,
   parseHostRunManifest,
-  plannerHostRunCopy,
   shellFenceManifest,
   parseHostRunReviewAnswer,
   parseHostRunStatus,
@@ -2804,7 +2803,6 @@ export async function createApp(options: AppOptions = {}) {
     // Once execution has started, a later failure still names what ran.
     let executedSteps: string[] = [];
     try {
-      const agentTask = `${buildAgentTask(intent, untrustedEvidence)}\n\nDYNAMIC CAPABILITY CONTRACT:\n${hostRunPlannerContract()}\n\n${capabilityPlannerContract()}`;
       const breakerKey = request.breakerKey ?? breakerKeyFor(request.operation, intent);
       const now = Date.now();
       const breaker = evaluateBreaker(
@@ -2845,14 +2843,26 @@ export async function createApp(options: AppOptions = {}) {
         return;
       }
       // A host-run manifest in the trusted intent is the one that runs; a
-      // broken one stops here, before any planner time is spent.
+      // broken one stops here, before any planner time is spent. With such a
+      // manifest the planner is not asked at all (card t_8156d81e): its copy
+      // was only ever compared, and its prompt (intent plus both contracts)
+      // capped the intent at about 12,000 characters of its 30,000. The plan
+      // is then the intent's manifest itself, rendered as it runs; doorkeeper,
+      // policy, envelope, net and verifier take it exactly as before.
       const intentHostRun = intentHostRunManifest(intent);
       const planner = findAgent("planner-agent", "opencode");
       if (!planner) throw new Error("planner not available");
-      updateHermesJob(job.id, "running", explanation({ phase: "planning", intent, reason: "Planner is producing a structured change plan." }));
-      const plannerRaw = await runIsolatedAgent(actor, session, planner, "planner", agentTask, "", 5 * 60_000, config.opencodeModel, job.id);
-      const planText = filterSensitiveContent(extractPlannerText(plannerRaw));
-      if (!planText || planText.length < 20) throw new Error("planner produced no reviewable plan");
+      let planText: string;
+      if (intentHostRun) {
+        planText = "```host-run\n" + JSON.stringify(intentHostRun) + "\n```";
+      } else {
+        const agentTask = `${buildAgentTask(intent, untrustedEvidence)}\n\nDYNAMIC CAPABILITY CONTRACT:\n${hostRunPlannerContract()}\n\n${capabilityPlannerContract()}`;
+        updateHermesJob(job.id, "running", explanation({ phase: "planning", intent, reason: "Planner is producing a structured change plan." }));
+        const plannerRaw = await runIsolatedAgent(actor, session, planner, "planner", agentTask, "", 5 * 60_000, config.opencodeModel, job.id);
+        planText = filterSensitiveContent(extractPlannerText(plannerRaw));
+        if (!planText || planText.length < 20) throw new Error("planner produced no reviewable plan");
+      }
+      const proposalStep = intentHostRun ? "Manifest from the trusted intent" : "Planner proposal";
 
       const proposalDir = path.join(path.dirname(config.dbPath), "proposals");
       await mkdir(proposalDir, { recursive: true, mode: 0o700 });
@@ -2865,25 +2875,25 @@ export async function createApp(options: AppOptions = {}) {
         workflowSteps: [{ id: "execute", label: "Execute reviewed proposal", description: intent, kind: "runbook" }],
       };
 
-      const manifest = parseCapabilityManifest(planText);
+      const manifest = intentHostRun ? null : parseCapabilityManifest(planText);
       const hostRun = intentHostRun ?? parseHostRunManifest(planText);
-      const intentHostRunNote = intentHostRun ? `host-run manifest taken from the trusted intent; planner copy: ${plannerHostRunCopy(planText, intentHostRun)}` : null;
+      const intentHostRunNote = intentHostRun ? "host-run manifest taken from the trusted intent; planner skipped (the intent's manifest is the plan)" : null;
       if (manifest && hostRun) throw new Error("the plan carries a capability manifest and a host-run manifest; one door per job");
       const updateTargets = manifest || hostRun ? [] : reviewedUpdateTargets(planText);
       let updateReview: Awaited<ReturnType<typeof reviewSelfUpdates>> | null = null;
       if (updateTargets.length > 0) {
         updateHermesJob(job.id, "running", explanation({
           phase: "reviewing", intent, reason: `The running Cockpit is reviewing ${UPDATE_KINDS[updateTargets[0].kind].subject} before it can be installed.`,
-          completed: ["Structured planner proposal"], evidence: [proposalPath, ...updateTargets.map((target) => `${UPDATE_KINDS[target.kind].updateAction} ${target.sha}`)],
+          completed: [proposalStep], evidence: [proposalPath, ...updateTargets.map((target) => `${UPDATE_KINDS[target.kind].updateAction} ${target.sha}`)],
         }), { plan: planText, proposalPath });
         updateReview = await reviewSelfUpdates(job.id, updateTargets, proposalDir);
       }
       const reviewRecord = updateReview ? { updateReview: summarizeUpdateReview(updateReview.diffs, updateReview.outcome, updateReview.reviewPath) } : {};
-      const reviewedSteps = ["Planner proposal", ...(updateReview ? ["Pre-install code review"] : []), hostRun ? "Doorkeeper review" : "Safety review", "Policy evaluation"];
+      const reviewedSteps = [proposalStep, ...(updateReview ? ["Pre-install code review"] : []), hostRun ? "Doorkeeper review" : "Safety review", "Policy evaluation"];
 
       updateHermesJob(job.id, "running", explanation({
         phase: "reviewing", intent, reason: "Independent safety review and hard-boundary policy are evaluating the proposal.",
-        completed: ["Structured planner proposal", ...(updateReview ? ["Pre-install code review"] : [])], evidence: [proposalPath],
+        completed: [proposalStep, ...(updateReview ? ["Pre-install code review"] : [])], evidence: [proposalPath],
       }), { plan: planText, proposalPath, ...reviewRecord });
       // The general host door has its own doorkeeper (host-run.ts): the
       // deterministic hits are its focus, and only its evidenced findings —
