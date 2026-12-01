@@ -25,6 +25,7 @@ Sandkasten.
 
 ```
 Planer ──► Plan mit einem ```host-run-Manifest (cockpit-host-run/v1)
+           (steht das Manifest im Intent, ist es der Plan; kein Planer-Lauf, Abschnitt 5)
         ──► Türsteher: isolierter Safety-Reviewer liest die konkreten Schritte
               (deterministische Treffer gehen als Fokus mit)
         ──► pass: API signiert den Envelope (HMAC, manifestHash, Ablauf, host.run)
@@ -796,16 +797,36 @@ Tür zum Standard für Host-Arbeit; ein Capability-Manifest nimmt er nur, wenn e
 Helfer die Aufgabe genau abdeckt. Ein Plan mit beiden Manifesten wird abgelehnt.
 
 Schreibt der Operator das Manifest selbst in den Intent (genau ein ```` ```host-run ````-Block),
-gilt dieses Manifest — nicht die Abschrift des Planers (`intentHostRunManifest`). Anlass: Jobs
-611ad26d (10.10.2026) und 83434c34 (13.10.2026) scheiterten an „host-run manifest is not valid
-JSON“, weil der Planer lange, stark escapte Manifeste nicht fehlerfrei auf eine Zeile abschrieb.
-Die Abschrift wird nur noch verglichen und als Evidenz vermerkt (`planner copy: identical |
-differs | absent | invalid (…)`). Zwei Blöcke oder ein ungültiger Block im Intent beenden den Job
-vor dem Planer mit dem Grund; einen Rückfall auf die Planer-Abschrift gibt es nicht. Türsteher,
-Schloss, Snapshot und Abbruch-Sicherheit prüfen und fahren genau das Intent-Manifest. Nur der
-vertrauenswürdige Intent zählt, nie die Evidenz. Die Grenzen gelten weiter (u. a. höchstens 16
-Checks — das Kernel-Manifest vom 13.10. hatte 17 und wäre auch mit fehlerfreier Abschrift
-gestoppt worden).
+gilt dieses Manifest (`intentHostRunManifest`), und der Planer wird gar nicht gefragt. Anlass:
+Jobs 611ad26d (10.10.2026) und 83434c34 (13.10.2026) scheiterten an „host-run manifest is not
+valid JSON“, weil der Planer lange, stark escapte Manifeste nicht fehlerfrei auf eine Zeile
+abschrieb; seitdem wurde seine Abschrift nur noch verglichen. Seit Karte t_8156d81e (30.11.2026)
+entfällt der Planer-Lauf ganz: Sein Prompt (Intent plus host-run- und Capability-Vertrag, zusammen
+knapp 18 000 Zeichen; der Intent geht JSON-escaped hinein) musste in die Broker-Grenze `planner` von 30 000 Zeichen passen
+(`apps/agent-broker/src/prompt-limits.mjs`), ein Intent mit Manifest durfte also nur rund 12 000
+Zeichen haben — der Pin-Wechsel (Karte t_54a90484, ~16 500 Zeichen) wurde mit „prompt length …
+exceeds planner limit 30000“ abgewiesen. Der Plan des Jobs ist jetzt das Intent-Manifest selbst,
+so gerendert, wie es läuft (```` ```host-run ```` + `JSON.stringify(manifest)`); er steht in
+`output.plan`, in der Proposal-Datei und im signierten Envelope (`planHash`), der Verifier liest
+ihn als `reviewed-plan`. Die Policy-Evidenz trägt `host-run manifest taken from the trusted intent;
+planner skipped (the intent's manifest is the plan)`, `completed` beginnt mit `Manifest from the
+trusted intent`, und `output.agentEngine` hat keinen `planner`-Eintrag (also auch kein NOTBETRIEB
+des Planers). Ein Capability-Block, der zusätzlich im Intent steht, wird nicht gelesen: Es läuft nur
+das host-run-Manifest. Zwei host-run-Blöcke oder ein ungültiger Block beenden den Job vor jedem
+Agenten mit dem Grund. Türsteher, Risiko-Riegel, Schloss (Envelope-HMAC), Netz (borg-Rückweg,
+Snapshot), Breaker und Verifier prüfen und fahren genau das Intent-Manifest, wie zuvor. Nur der
+vertrauenswürdige Intent zählt, nie die Evidenz. Ein Intent ohne host-run-Block geht unverändert
+über den Planer. Die Grenzen des Manifests gelten weiter (u. a. höchstens 16 Checks — das
+Kernel-Manifest vom 13.10. hatte 17).
+
+Größe eines solchen Intents: Die Grenze setzt jetzt das Prüfmaterial des Türstehers
+(`HOST_RUN_REVIEW_PROMPT_LIMIT`, 100 000 Byte samt seiner Anweisungen), nicht mehr der Planer.
+Gemessen (30.11.2026, ASCII-Intent, ohne geprüfte Dateien und Paket): bis etwa 70 000 Zeichen
+Intent ist das Material vollständig; der Verifier (100 000 Zeichen, kürzt Plan und Übergabe selbst)
+greift erst später. Geprüfte Dateien aus `/opt/server-dienste`, ein Paket, der Verlauf der Tür und
+Mehrbyte-Zeichen verbrauchen vom selben Budget; darüber endet der Job als unvollständiges Material
+(`blocked_prerequisite`), nie als Lauf. Für Bestell-Skripte empfiehlt sich deshalb eine Obergrenze
+von 40 000 Zeichen.
 
 ## 6. Ehrliche Grenze
 

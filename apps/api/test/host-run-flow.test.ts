@@ -9,6 +9,8 @@ import { agentPromptLimit } from "../src/agent-broker.js";
 import { createApp, verifierInstruction } from "../src/app.js";
 import type { AppConfig } from "../src/config.js";
 import { CockpitDatabase } from "../src/db.js";
+import { hashCanonical } from "../src/hermes-security.js";
+import { hostRunManifestHash, parseHostRunManifest, type HostRunManifest } from "../src/host-run.js";
 import type { ForgejoFetch } from "../src/host-run-package.js";
 import { fakeForgejo, PACKAGE_COMMIT, PACKAGE_FILES } from "./fixtures/forgejo-package.js";
 
@@ -701,7 +703,9 @@ describe("host door: uninterruptible steps through the API", () => {
 // Vorfall 10./13.10.2026 (Jobs 611ad26d, 83434c34): the planner copied the
 // operator's long manifest into a line that was not valid JSON, and the run
 // died before the doorkeeper. A manifest in the trusted intent is now the one
-// that is reviewed, signed and run; the planner's copy is only compared.
+// that is reviewed, signed and run, and the planner is not asked at all (card
+// t_8156d81e): its prompt — intent plus both contracts within 30,000 — capped
+// such an intent at about 12,000 characters.
 describe("host door: the operator's manifest comes from the intent", () => {
   const recorded = readFileSync(new URL("./fixtures/host-run-kernel-20261013.json", import.meta.url), "utf8");
   const realIntent = readFileSync(new URL("./fixtures/host-run-kernel-20261013-intent.txt", import.meta.url), "utf8");
@@ -715,36 +719,74 @@ describe("host door: the operator's manifest comes from the intent", () => {
   const brokenCopy = copied.replace('\\"$(dpkg --audit)\\"', '"$(dpkg --audit)"');
   const evidence = (job: { output?: Record<string, unknown> | null }) => ((job.output?.policy as { evidence: string[] }).evidence).join("\n");
 
-  it("runs the real kernel manifest from the intent although the planner's copy is not valid JSON", async () => {
+  it("runs the real kernel manifest from the intent without asking the planner", async () => {
+    // The planner would answer with a broken copy, as on 13.10.; it is not asked.
     const flow = await setup({ intent: kernelIntent, plan: brokenCopy, doorkeeper: "VERDICT: pass\nNOTES: planned kernel window" });
     const job = await flow.submit();
 
     expect(job.status).toBe("completed");
+    expect(flow.agentCalls.map((call) => call.role)).toEqual(["verifier"]);
     const start = flow.executorCalls.find((call) => call.payload.action === "host.run")!;
     expect(start.payload.manifest).toEqual(JSON.parse(JSON.stringify(job.output?.hostRun)));
     expect(job.output?.hostRun).toMatchObject({ name: fitted.name, mutates: true });
     expect(start.payload.envelope).toMatchObject({ gatePassed: true, capabilities: ["host.run"] });
     expect(flow.doorkeeperPrompts[0]).toContain("docker ps --format '{{.Names}}'");
-    expect(evidence(job)).toContain("host-run manifest taken from the trusted intent; planner copy: invalid (host-run manifest is not valid JSON: ");
-    expect(flow.agentCalls.map((call) => call.role)).toEqual(["planner", "verifier"]);
+    expect(evidence(job)).toContain("host-run manifest taken from the trusted intent; planner skipped (the intent's manifest is the plan)");
+    expect((job.output?.explanation as { completed: string[] }).completed[0]).toBe("Manifest from the trusted intent");
   });
 
-  it("dry run through the planner path: an exact copy is recorded as identical", async () => {
-    const flow = await setup({ intent: kernelIntent, plan: copied, doorkeeper: "VERDICT: pass" });
+  it("signs, stores and verifies the intent's manifest as the plan, exactly as it runs", async () => {
+    const flow = await setup({ intent: kernelIntent, plan: copied.replace("{{.Names}}", "{{.ID}}"), doorkeeper: "VERDICT: pass" });
     const job = await flow.submit();
     expect(job.status).toBe("completed");
-    expect(evidence(job)).toContain("planner copy: identical");
+    const plan = String(job.output?.plan);
+    const hostRunOutput = job.output?.hostRun as HostRunManifest;
+    expect(hostRunManifestHash(parseHostRunManifest(plan)!)).toBe(hostRunManifestHash(hostRunOutput));
+    expect(plan).toContain("{{.Names}}");
+    const envelope = job.output?.envelope as { planHash: string; manifestHash: string };
+    expect(envelope.planHash).toBe(hashCanonical(plan));
+    expect(envelope.manifestHash).toBe(hostRunManifestHash(hostRunOutput));
+    expect(readFileSync(String(job.output?.proposalPath), "utf8")).toBe(plan);
+    const verifier = flow.agentCalls.find((call) => call.role === "verifier")!;
+    expect(verifier.prompt).toContain("reviewed-plan");
+    expect(verifier.prompt).toContain("{{.Names}}");
   });
 
-  it("keeps the intent's manifest when the planner rewrites a step or leaves it out", async () => {
-    for (const [plan, note] of [[copied.replace("{{.Names}}", "{{.ID}}"), "differs"], ["## Plan\nRun the manifest from the intent.", "absent"]]) {
-      const flow = await setup({ intent: kernelIntent, plan, doorkeeper: "VERDICT: pass" });
-      const job = await flow.submit();
-      expect(job.status).toBe("completed");
-      expect(evidence(job)).toContain(`planner copy: ${note}`);
-      const start = flow.executorCalls.find((call) => call.payload.action === "host.run")!;
-      expect(start.payload.manifest.steps[0].run).toContain("{{.Names}}");
-    }
+  it("takes a 20,000-character intent with a host-run manifest past the planner's 30,000 bound", async () => {
+    // The size of the pin-change intent (card t_54a90484, about 16,500
+    // characters) with room: prose plus a manifest whose two steps write
+    // scripts in heredocs. Through the planner the prompt was intent + both
+    // contracts and the broker refused it ("exceeds planner limit 30000").
+    const script = (name: string) => `cat > /usr/local/lib/umst/${name}.sh <<'EOF'\n#!/bin/bash\nset -euo pipefail\n${Array.from({ length: 135 }, (_, i) => `echo "${name} line ${i}: keep the old stand until the new one runs"`).join("\n")}\nEOF\nchmod 0755 /usr/local/lib/umst/${name}.sh`;
+    const big = {
+      version: "cockpit-host-run/v1", name: "pin change", purpose: "switch the agent image pin; the old stand stays until the new one runs", mutates: true,
+      steps: [{ name: "write switch script", run: script("umstellen") }, { name: "write return script", run: script("zurueck") }],
+      checks: [{ name: "scripts in place", run: "test -x /usr/local/lib/umst/umstellen.sh && test -x /usr/local/lib/umst/zurueck.sh" }],
+      rollback: ["rm the two scripts; nothing else changed"], risk: ["contained"],
+    };
+    const prose = "Switch the pin as discussed on the card. ".repeat(40);
+    const intent = `${prose}\n\n\u0060\u0060\u0060host-run\n${JSON.stringify(big)}\n\u0060\u0060\u0060`;
+    expect(intent.length).toBeGreaterThan(20_000);
+    expect(intent.length).toBeLessThan(24_000);
+
+    const flow = await setup({ intent, plan: "unused", doorkeeper: "VERDICT: pass" });
+    const job = await flow.submit();
+    expect(JSON.stringify(job.output)).not.toMatch(/prompt length|exceeds planner limit/);
+    expect(job.status).toBe("completed");
+    expect(flow.agentCalls.map((call) => call.role)).toEqual(["verifier"]);
+    const start = flow.executorCalls.find((call) => call.payload.action === "host.run")!;
+    expect(start.payload.manifest.steps[1].run).toContain("zurueck line 134");
+    expect(flow.doorkeeperPrompts[0]).toContain("zurueck line 134");
+  });
+
+  it("still plans an intent without a host-run manifest through the planner", async () => {
+    const flow = await setup({ plan: planWith(hostRun), doorkeeper: "VERDICT: pass" });
+    const job = await flow.submit();
+    expect(job.status).toBe("completed");
+    expect(flow.agentCalls.map((call) => call.role)).toEqual(["planner", "verifier"]);
+    expect(flow.agentCalls[0].prompt).toContain("THE GENERAL HOST DOOR");
+    expect(evidence(job)).not.toContain("planner skipped");
+    expect((job.output?.explanation as { completed: string[] }).completed[0]).toBe("Planner proposal");
   });
 
   it("stops the real 17-check intent of 13.10. before the planner runs", async () => {
@@ -765,16 +807,17 @@ describe("host door: the operator's manifest comes from the intent", () => {
     expect(flow.executorCalls).toHaveLength(0);
   });
 
-  it("still allows one door per job when the planner adds a capability manifest", async () => {
+  it("runs only the intent's host-run manifest when the intent also carries a capability manifest", async () => {
     const capability = {
       version: "cockpit-capability/v1", name: "read", purpose: "read a file", steps: [{ argv: ["/usr/bin/true"], cwd: "/tmp", runAsUser: "nobody" }],
       readablePaths: [], writablePaths: [], network: "none", expectedEffects: ["none"], verification: ["exit 0"], rollback: ["none needed"], risk: ["contained"],
     };
-    const flow = await setup({ intent: kernelIntent, plan: planWith(capability), doorkeeper: "VERDICT: pass" });
+    const flow = await setup({ intent: `${"```capability\n" + JSON.stringify(capability) + "\n```"}\n${kernelIntent}`, plan: planWith(capability), doorkeeper: "VERDICT: pass" });
     const job = await flow.submit();
-    expect(job.status).toBe("failed_execution");
-    expect(JSON.stringify(job.output)).toContain("one door per job");
-    expect(flow.executorCalls).toHaveLength(0);
+    expect(job.status).toBe("completed");
+    expect(job.output?.manifest).toBeNull();
+    expect(flow.executorCalls.map((call) => call.payload.action)).not.toContain("capability.execute");
+    expect(flow.executorCalls.find((call) => call.payload.action === "host.run")!.payload.manifest.name).toBe(fitted.name);
   });
 });
 
