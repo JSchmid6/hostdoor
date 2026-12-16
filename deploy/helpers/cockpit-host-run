@@ -29,10 +29,13 @@
 //                      abgeschlossene borg-Backup ist höchstens 30 h alt (ein
 //                      späterer gescheiterter Lauf nimmt es nicht weg), dann ein
 //                      Maschinen-Snapshot beim Hoster (cockpit-vps-snapshot,
-//                      rotiert den ältesten cockpit-eigenen). Fehlt der Rückweg,
-//                      laufen nur die drei festen Ausnahmen (netException):
-//                      Notfall-Abschalten, die Reparatur des Backups selbst und
-//                      die Notkopie (nur anfügendes Repo auf der Box) —
+//                      rotiert den ältesten cockpit-eigenen). Fehlt der Rückweg
+//                      (Backup zu alt oder nicht lesbar), läuft ein Lauf nur
+//                      mit der Freigabe des Operators (operatorApproved; ein
+//                      altes Backup verhindert nur die automatische Freigabe,
+//                      Jochen 16.12.2026) oder als eine der zwei festen
+//                      Ausnahmen (netException, cockpit-return-path.mjs):
+//                      Notfall-Abschalten und die Reparatur des Backups selbst —
 //                      jeder Schritt, jede Prüfung und jeder Rückweg in einer
 //                      festen Grammatik; der Snapshot bleibt Pflicht;
 //                lab0  das borg-Ziel, kein borg-Client, ohne Hoster: ein lokaler
@@ -88,6 +91,7 @@ import { spawn, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
 import { stateStepKinds, stepUninterruptible } from "./cockpit-state-steps.mjs";
+import { netException, returnPathAge } from "./cockpit-return-path.mjs";
 
 const env = process.env;
 const STATE_ROOT = env.HOST_RUN_STATE_DIR || "/var/lib/wireguard-ops-cockpit/host-runs";
@@ -152,12 +156,6 @@ const PACKAGE_REPO = /^[A-Za-z0-9][A-Za-z0-9._-]{0,99}\/[A-Za-z0-9][A-Za-z0-9._-
 const PACKAGE_PATH = /^(?!.*(?:^|\/)\.{1,2}(?:\/|$))[A-Za-z0-9._-]+(?:\/[A-Za-z0-9._-]+){0,15}$/;
 // Zusätzliche Umgebung der Schritte und Prüfungen (nur COCKPIT_PACKAGE).
 const stepEnv = {};
-// Rückweg statt letzter Lauf (Jochen 28.10.2026, Karte t_30c9ea52): verlangt wird
-// das Archiv der letzten Nacht. 24 h Takt des Timers plus 6 h für dessen Streuung
-// und die Laufzeit (Start 00:07–02:26, Dauer bis ~1 h): der Ausfall einer Nacht
-// sperrt also spätestens am Morgen danach, nicht erst Tage später.
-const BORG_MAX_AGE_HOURS = 30;
-const BORG_ACTION_BIN = "/usr/local/sbin/cockpit-borg-action";
 const SNAPSHOT_NAME_MAX = 30; // Grenze des Hosters (Contabo) für Snapshot-Namen
 const ACTIVE_PHASES = new Set(["preflight", "resuming", "running", "rebooting", "checking"]);
 const REBOOT_GRACE_MS = 30 * 60 * 1000;
@@ -815,152 +813,13 @@ function dataLockHeld() {
 // oneshot-Unit erfolgreich endete (borgmatic exit 0: Dumps, Archiv und Prüfung
 // durch). Ein späterer gescheiterter Lauf (last_run_result) nimmt diesen Rückweg
 // nicht weg — er steht im Protokoll, sperrt aber nicht (Jochen 28.10.2026).
+// Die Regel selbst (Alter, Grenze 30 h) steht in cockpit-return-path.mjs, dieselbe
+// Quelle, mit der die API schon beim Planen entscheidet.
 function borgFresh() {
   const out = spawnSync(BORG_STATUS[0], BORG_STATUS.slice(1), { encoding: "utf8", timeout: 300000, maxBuffer: 4 * 1024 * 1024 });
   if (out.status !== 0) return { ok: false, why: `borg status failed (exit ${out.status})` };
   const value = (key) => (out.stdout.match(new RegExp(`^${key}=(.*)$`, "m"))?.[1] || "").trim();
-  const end = value("last_run_end");
-  const result = value("last_run_result");
-  const ended = Date.parse(end);
-  if (!Number.isFinite(ended)) return { ok: false, why: "no successfully finished borg backup is known (no return path)" };
-  const ageHours = (Date.now() - ended) / 3600000;
-  const record = { lastRunEnd: end, lastRunResult: result, ageHours: Math.round(ageHours * 10) / 10 };
-  if (ageHours > BORG_MAX_AGE_HOURS) {
-    const last = result && result !== "success" ? `; the last borg run did not succeed (${result})` : "";
-    return { ok: false, why: `the last successful borg backup is ${record.ageHours} h old (limit ${BORG_MAX_AGE_HOURS} h)${last} — no return path`, record };
-  }
-  return { ok: true, record };
-}
-
-// ── Ausnahmen vom Rückweg (Jochen 28.10.2026, Karte t_30c9ea52) ─────────────
-// Ohne jungen Rückweg dürfen genau drei Arten Lauf trotzdem starten, damit die
-// Sperre sich nicht selbst festhält: (a) Notfall-Abschalten — ein vHost aus
-// (a2dissite) oder ein Dienst gestoppt, jeweils mit dem passenden Rückweg;
-// (b) die Reparatur des Backups selbst (DB-Zugang des Backups über
-// cockpit-borg-action db-access, danach ein Backup-Lauf); (c) die Notkopie auf
-// die Box (cockpit-borg-action notkopie, Jochen 15.12.2026). Erkannt wird nur, was
-// VOLLSTÄNDIG in der festen Grammatik steht: jede Zeile jedes Schritts, jeder
-// Prüfung und jedes Rückwegs ist genau eine der Formen unten — ganze Zeile,
-// keine Shell-Zeichen, keine Variablen. Ein einziger fremder Befehl, und der
-// Lauf ist ein gewöhnlicher Lauf (preflight_failed ohne Rückweg). Schloss,
-// Türsteher, Risiko-Riegel und der Maschinen-Snapshot bleiben bei allen dreien unverändert.
-const NAME_RE = /^[A-Za-z0-9][A-Za-z0-9@._-]{0,79}$/;
-const OTHER_UNIT_TYPE = /\.(?:socket|device|mount|automount|swap|target|path|timer|slice|scope)$/;
-// Was ein Notfall stoppen darf, ist eine Positivliste (Zweitprüfung B3,
-// 28.10.2026): nur Dienste, die eine einzelne Anwendung tragen — PHP-FPM-Pools
-// (WordPress, Nextcloud), Collabora (coolwsd), notify_push und die
-// nextcloud-*-Hilfsdienste. Zugang, Netz, Firewall, Schutz- und Protokolldienste,
-// das Cockpit, die Sicherung und was alle Seiten trägt (Apache, Datenbank,
-// Docker, GitLab), stehen nie darin; für sie bleibt der gewöhnliche Lauf mit Rückweg.
-const UNIT_EMERGENCY = /^(?:php[0-9]+(?:\.[0-9]+)?-fpm|coolwsd|notify_push|nextcloud-[A-Za-z0-9._-]{1,60})$/;
-function unitArg(name) {
-  if (!NAME_RE.test(name) || OTHER_UNIT_TYPE.test(name)) return null;
-  const unit = name.replace(/\.service$/, "");
-  return UNIT_EMERGENCY.test(unit) ? unit : null;
-}
-function siteArg(name) {
-  return /^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$/.test(name) && !name.endsWith(".") ? name.replace(/\.conf$/, "") : null;
-}
-const APACHE_READ = /^(?:apache2ctl|apachectl) (?:configtest|-t|-S)$/;
-const RELOAD_APACHE = /^systemctl reload apache2(?:\.service)?$/;
-
-function emergencyLine(line, where) {
-  let m;
-  if (APACHE_READ.test(line)) return { ok: true };
-  if (where === "step") {
-    if (RELOAD_APACHE.test(line)) return { ok: true };
-    if ((m = line.match(/^a2dissite (?:-q )?(\S+)$/)) && siteArg(m[1])) return { ok: true, off: `site ${siteArg(m[1])}` };
-    if ((m = line.match(/^systemctl stop (\S+)$/)) && unitArg(m[1])) return { ok: true, off: `unit ${unitArg(m[1])}` };
-  } else if (where === "check") {
-    if ((m = line.match(/^(?:! )?systemctl is-active --quiet (\S+)$/)) && NAME_RE.test(m[1])) return { ok: true };
-    if ((m = line.match(/^test (?:! )?-e \/etc\/apache2\/sites-enabled\/(\S+)\.conf$/)) && siteArg(m[1])) return { ok: true };
-  } else {
-    if (RELOAD_APACHE.test(line)) return { ok: true };
-    if ((m = line.match(/^a2ensite (?:-q )?(\S+)$/)) && siteArg(m[1])) return { ok: true, back: `site ${siteArg(m[1])}` };
-    if ((m = line.match(/^systemctl start (\S+)$/)) && unitArg(m[1])) return { ok: true, back: `unit ${unitArg(m[1])}` };
-  }
-  return { ok: false };
-}
-
-function repairLine(line, where) {
-  const dbAccess = (verbs) => verbs.some((verb) => line === `${BORG_ACTION_BIN} db-access ${verb}`);
-  if (where === "step") {
-    if (dbAccess(["ensure", "adopt"])) return { ok: true, ensure: true };
-    if (dbAccess(["status", "check"]) || line === "systemctl start borgmatic.service" || line === `${BORG_ACTION_BIN} status`) return { ok: true };
-  } else if (where === "check") {
-    if (dbAccess(["status", "check"]) || line === `${BORG_ACTION_BIN} status`) return { ok: true };
-    if (line === "! systemctl is-failed --quiet borgmatic.service" || line === "systemctl is-active --quiet borgmatic.timer") return { ok: true };
-  } else if (dbAccess(["restore"])) return { ok: true };
-  return { ok: false };
-}
-
-// (c) Notkopie (Jochen 15.12.2026, Karte t_ca88f6db): ist das borg-Ziel aus,
-// gibt es keinen jungen Rückweg — und ohne Rückweg keinen Lauf, der einen neuen
-// schafft. Die Ausnahme erlaubt genau das zweite, nur anfügende Repo auf der Box
-// über `cockpit-borg-action notkopie …`: Schritte key, trust <typ> <base64>,
-// init, create (wenigstens einer davon), dazu lesend status/list/check/probe;
-// Prüfungen nur lesend; der Rückweg ist `notkopie stop` (stoppt nur die Unit der
-// Notkopie, löscht nichts). Kein anderes Verb des Helfers, kein systemctl, keine
-// Shell. Der Helfer selbst kennt kein prune/compact/delete und nie das Lab0-Repo.
-const NOTKOPIE_READ = ["status", "list", "check", "probe"];
-const NOTKOPIE_WRITE = ["key", "init", "create"];
-// Host-Schlüssel der Box im SSH-Wire-Format: Typname und feste Länge — dieselbe
-// Prüfung wie notkopie_hostkey_ok im Helfer. Ein base64 ausserhalb davon ist
-// keine Notkopie-Zeile.
-const NOTKOPIE_HOSTKEY = {
-  "ssh-ed25519": { bytes: 51, prefix: "0000000b7373682d6564323535313900000020" },
-  "ecdsa-sha2-nistp256": { bytes: 104, prefix: "0000001365636473612d736861322d6e69737470323536000000086e697374703235360000004104" },
-};
-function notkopieHostKey(type, b64) {
-  const form = NOTKOPIE_HOSTKEY[type];
-  if (!form || !/^[A-Za-z0-9+/]{4,200}={0,2}$/.test(b64)) return false;
-  const raw = Buffer.from(b64, "base64");
-  if (raw.toString("base64") !== b64) return false;
-  return raw.length === form.bytes && raw.toString("hex").startsWith(form.prefix);
-}
-function copyLine(line, where) {
-  const notkopie = (verbs) => verbs.some((verb) => line === `${BORG_ACTION_BIN} notkopie ${verb}`);
-  if (where === "step") {
-    if (notkopie(NOTKOPIE_WRITE)) return { ok: true, copy: true };
-    const m = line.match(/^\/usr\/local\/sbin\/cockpit-borg-action notkopie trust (\S+) (\S+)$/);
-    if (m && line.startsWith(`${BORG_ACTION_BIN} `) && notkopieHostKey(m[1], m[2])) return { ok: true, copy: true };
-    if (notkopie(NOTKOPIE_READ) || line === `${BORG_ACTION_BIN} status`) return { ok: true };
-  } else if (where === "check") {
-    if (notkopie(NOTKOPIE_READ) || line === `${BORG_ACTION_BIN} status`) return { ok: true };
-  } else if (notkopie(["stop"])) return { ok: true };
-  return { ok: false };
-}
-
-// { kind, why } für einen ändernden Lauf, der ganz in einer Ausnahme-Grammatik
-// steht, sonst null. Ein Rückweg-Eintrag darf mehrere Formen mit " && " reihen
-// ("a2ensite x && systemctl reload apache2"); Schritte und Prüfungen je Zeile.
-function netException(manifest) {
-  if (!manifest?.mutates || manifest.steps.some((step) => step.reboot === true)) return null;
-  if (manifest.rollback.some((entry) => typeof entry !== "string")) return null;
-  const split = (text) => text.split("\n").map((line) => line.trim()).filter(Boolean);
-  const all = [
-    ...manifest.steps.flatMap((step) => split(step.run).map((line) => ["step", line])),
-    ...manifest.checks.flatMap((check) => split(check.run).map((line) => ["check", line])),
-    ...manifest.rollback.flatMap((entry) => split(entry).flatMap((line) => line.split(/\s+&&\s+/)).map((line) => ["rollback", line])),
-  ];
-  if (!all.some(([where]) => where === "rollback")) return null;
-  const emergency = all.map(([where, line]) => emergencyLine(line, where));
-  if (emergency.every((hit) => hit.ok)) {
-    const off = new Set(emergency.filter((hit) => hit.off).map((hit) => hit.off));
-    const back = new Set(emergency.filter((hit) => hit.back).map((hit) => hit.back));
-    if (off.size > 0 && [...off].every((what) => back.has(what))) {
-      return { kind: "emergency-shutdown", why: `emergency shutdown (${[...off].join(", ")}) with its way back` };
-    }
-  }
-  const repair = all.map(([where, line]) => repairLine(line, where));
-  if (repair.every((hit) => hit.ok) && repair.some((hit) => hit.ensure)) {
-    return { kind: "backup-repair", why: "repair of the backup's database access (cockpit-borg-action db-access ensure|adopt), then a backup run" };
-  }
-  const copy = all.map(([where, line]) => copyLine(line, where));
-  if (copy.every((hit) => hit.ok) && copy.some((hit) => hit.copy)) {
-    return { kind: "emergency-copy", why: "emergency copy to the append-only repository on the box (cockpit-borg-action notkopie), way back: notkopie stop" };
-  }
-  return null;
+  return returnPathAge(value("last_run_end"), value("last_run_result"));
 }
 
 function takeSnapshot(jobId, net) {
@@ -984,7 +843,7 @@ function takeSnapshot(jobId, net) {
 async function payload(jobId) {
   if (env.COCKPIT_HOST_RUN_IN_UNIT !== "1") fail("the payload runs only inside its own unit", 64);
   if (!JOB_ID.test(jobId || "")) fail("invalid job id");
-  const { manifest } = verifyRequest(readJson(`${runDir(jobId)}/request.json`), { checkExpiry: false });
+  const { manifest, envelope } = verifyRequest(readJson(`${runDir(jobId)}/request.json`), { checkExpiry: false });
   const state = readState(jobId);
   if (state.phase === "finished") fail(`host run ${jobId} is finished`, 75);
   logPath = `${runDir(jobId)}/output.log`;
@@ -1006,12 +865,19 @@ async function payload(jobId) {
           const last = borg.record.lastRunResult && borg.record.lastRunResult !== "success" ? `; the last borg run did not succeed (${borg.record.lastRunResult})` : "";
           log(`== instance role ${role.role}; borg: last successful backup ${borg.record.lastRunEnd} (${borg.record.ageHours} h ago)${last}`);
         } else {
+          // Ohne Rückweg (Jochen 16.12.2026): eine der zwei festen Ausnahmen oder
+          // die Freigabe des Operators für genau diesen Plan (operatorApproved im
+          // signierten Envelope). Die API schickt einen solchen Lauf schon beim
+          // Planen zur Freigabe (hostRunPolicy); hier hält die zweite Prüfung.
           const exception = netException(manifest);
-          if (!exception) return finish(state, "preflight_failed", `${borg.why}; nothing was executed`);
-          state.netException = exception.kind;
+          const kind = exception?.kind ?? (envelope.operatorApproved === true ? "operator-approved" : null);
+          if (!kind) return finish(state, "preflight_failed", `${borg.why}; without a young backup only the operator's approval or a fixed exception starts a mutating run; nothing was executed`);
+          state.netException = kind;
           saveState(state);
           log(`== instance role ${role.role}; borg: ${borg.why}`);
-          log(`== net exception ${exception.kind}: ${exception.why} — runs without a young backup; the machine snapshot is still taken`);
+          log(exception
+            ? `== net exception ${kind}: ${exception.why} — runs without a young backup; the machine snapshot is still taken`
+            : `== net exception ${kind}: the operator approved exactly this plan — runs without a young backup; the machine snapshot is still taken`);
         }
       } else if (net.guests) {
         log(`== instance role ${role.role}: Proxmox host — no backup age check; a local host snapshot and a snapshot of every guest instead`);

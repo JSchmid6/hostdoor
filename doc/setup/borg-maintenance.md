@@ -386,8 +386,9 @@ Ist das borg-Ziel aus (Lab0 seit 14.12.2026), schreibt `cockpit-borg-action notk
 nur anfügendes Repo auf eine Platte an der Box — gleiche Quellen und DB-Hooks, eigener SSH-Schlüssel,
 eigener Repo-Schlüssel, nie prune/compact/delete, nie das Lab0-Repo. `create` läuft wie `check`/`repair`
 als eigene Unit (`cockpit-borg-notkopie-*`) unter `/run/lock/cockpit-borg.lock`; solange sie läuft,
-weist `check`/`repair` die Sperre ab und das Nachtbackup wartet. Ohne Rückweg startet so ein Lauf über
-die dritte feste Ausnahme `emergency-copy`. Alles Weitere: `doc/setup/notkopie.md`.
+weist `check`/`repair` die Sperre ab und das Nachtbackup wartet. Ohne Rückweg startet so ein Lauf nur
+mit Jochens Freigabe (Backup-Riegel, 16.12.2026; die Ausnahme `emergency-copy` ist entfallen). Alles
+Weitere: `doc/setup/notkopie.md`.
 
 ## Backup-Quellen ergänzen (`sources`, 02.11.2026)
 

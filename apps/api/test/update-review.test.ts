@@ -48,8 +48,9 @@ const NONCE = "feedfacecafebeef";
 // judged by effect (t_befe7fc7, +~1 kB). 18_600 since G9 names the chain rule and the
 // door's recent record (t_f9c7dcec, +~0.5 kB). 19_200 since G9 also names the host-run
 // package, the files of reviewed repositories and the record's room (merge of main into
-// t_befe7fc7, card t_8e0fab89, +~0.6 kB). 19_250 since G5 names the third net exception,
-// emergency-copy (card t_ca88f6db, +18 bytes).
+// t_befe7fc7, card t_8e0fab89, +~0.6 kB). 19_250 since G5 names the operator-approved run
+// as the way without a return path (+29 bytes; the third net exception emergency-copy of
+// card t_ca88f6db is gone again, Jochen 16.12.2026).
 const SMALL_PASS = 19_250;
 
 function section(path: string, lines: string[]): { path: string; text: string } {
