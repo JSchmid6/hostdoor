@@ -6,7 +6,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
-import { hostRunManifestHash, parseHostRunManifest } from "../src/host-run.js";
+import { hostRunManifestHash, notkopieWriteLine, parseHostRunManifest } from "../src/host-run.js";
 
 // Harness for the root helper of the general door (deploy/helpers/cockpit-host-run).
 // The helper runs for real (same Node, real bash for the steps); systemd-run,
@@ -590,9 +590,12 @@ describe("cockpit-host-run: net exceptions without a return path", () => {
     rollback: [`${BA} notkopie stop`],
     ...partial,
   });
+  // Every run with a write line waits for the operator (Jochen 15.12.2026, card
+  // t_ca88f6db): the approved envelope, as the approval route signs it.
+  const approved = { gatePassed: undefined, operatorApproved: true };
 
   it("the emergency copy runs without a young backup — the snapshot first, then exactly its typed steps", () => {
-    run(["start"], request(copy()), noReturnPath);
+    run(["start"], request(copy(), approved), noReturnPath);
     const { state, logTail } = status();
     expect(state.netException).toBe("emergency-copy");
     expect(state.snapshot).toMatchObject({ kind: "machine", snapshotId: "snap-42" });
@@ -609,7 +612,7 @@ describe("cockpit-host-run: net exceptions without a return path", () => {
   ];
   for (const [what, build] of copies) {
     it(`the emergency copy: ${what}`, () => {
-      run(["start"], request(build()), noReturnPath);
+      run(["start"], request(build(), approved), noReturnPath);
       const { state } = status();
       expect(state.netException).toBe("emergency-copy");
       expect(state.snapshot).toMatchObject({ kind: "machine", snapshotId: "snap-42" });
@@ -644,11 +647,128 @@ describe("cockpit-host-run: net exceptions without a return path", () => {
   ];
   for (const [what, build] of notCopies) {
     it(`no emergency copy without a return path: ${what}`, () => {
-      run(["start"], request(build()), noReturnPath);
+      run(["start"], request(build(), approved), noReturnPath);
       const { state } = status();
       expect(state.status).toBe("preflight_failed");
       expect(state.netException).toBeNull();
       expect(existsSync(path.join(dir, "snapshot.log"))).toBe(false);
+    });
+  }
+
+  // The write verbs open only with the operator's approval: whatever risk the
+  // manifest declares, with or without a young backup, wherever the line stands.
+  const shut = (out: { code: number | null; stderr: string }) => {
+    expect(out.code).toBe(77);
+    expect(out.stderr).toContain("emergency-copy write verbs (cockpit-borg-action notkopie key|trust|init|create) need the operator's approval");
+    expect(existsSync(path.join(dir, "runs", "job-1"))).toBe(false);
+    expect(existsSync(path.join(dir, "units.log"))).toBe(false);
+  };
+  const writes: Array<[string, string]> = [
+    ["key", `${BA} notkopie key`],
+    ["init", `${BA} notkopie init`],
+    ["create", `${BA} notkopie create`],
+    ["trust ssh-ed25519", `${BA} notkopie trust ssh-ed25519 ${HOST_ED}`],
+    ["trust ecdsa-sha2-nistp256", `${BA} notkopie trust ecdsa-sha2-nistp256 ${HOST_ECDSA}`],
+  ];
+  for (const [verb, line] of writes) {
+    it(`keeps the emergency copy's ${verb} shut on the doorkeeper's pass alone, declared contained`, () => {
+      shut(run(["start"], request(copy({ steps: [{ name: verb, run: line, timeoutSeconds: 600 }], risk: ["contained"] })), noReturnPath));
+    });
+  }
+  it("keeps a write line shut in an ordinary run with a young backup", () => {
+    shut(run(["start"], request(manifest({ steps: [{ name: "c", run: `echo before\n  ${BA} notkopie create  `, timeoutSeconds: 600 }] }))));
+  });
+  it("keeps a write line shut in a check, in the way back and in a read-only run", () => {
+    shut(run(["start"], request(manifest({ checks: [{ name: "c", run: `${BA} notkopie create`, timeoutSeconds: 600 }] }))));
+    shut(run(["start"], request(manifest({ rollback: [`${BA} notkopie init`] }))));
+    shut(run(["start"], request(manifest({ mutates: false, steps: [{ name: "k", run: `${BA} notkopie key`, timeoutSeconds: 120 }] }))));
+  });
+  it("opens a write line for the operator's approval, also in an ordinary run", () => {
+    expect(run(["start"], request(manifest({ steps: [{ name: "c", run: `${BA} notkopie create`, timeoutSeconds: 600 }] }), approved)).code).toBe(0);
+    expect(status().state.netException).toBeNull();
+  });
+  it("leaves the reading verbs and the way back stop free", () => {
+    const reading = manifest({
+      steps: [{ name: "r", run: ["status", "list", "check", "probe"].map((verb) => `${BA} notkopie ${verb}`).join("\n") + `\n${BA} status`, timeoutSeconds: 300 }],
+      checks: [{ name: "s", run: `${BA} notkopie status`, timeoutSeconds: 300 }], rollback: [`${BA} notkopie stop`],
+    });
+    const out = run(["start"], request(reading));
+    expect(out.code).toBe(0);
+    expect(out.stderr).not.toContain("emergency-copy");
+  });
+  it("asks for the approval again when a run with a write line continues after the boot", () => {
+    const rebooting = manifest({ steps: [{ name: "reboot", reboot: true }, { name: "copy", run: `${BA} notkopie create`, timeoutSeconds: 600 }] });
+    expect(run(["start"], request(rebooting, approved)).code).toBe(0);
+    expect(status().state.phase).toBe("rebooting");
+    const file = path.join(dir, "runs", "job-1", "request.json");
+    const stored = JSON.parse(readFileSync(file, "utf8"));
+    const { digest: _digest, ...unsigned } = { ...stored.envelope, operatorApproved: undefined, gatePassed: true };
+    stored.envelope = { ...unsigned, digest: createHmac("sha256", SECRET).update(JSON.stringify(unsigned)).digest("hex") };
+    writeFileSync(file, JSON.stringify(stored));
+    writeFileSync(path.join(dir, "boot_id"), "boot-b\n");
+    run(["resume"]);
+    expect(status().state.status).not.toBe("success");
+    expect(status().state.steps[1].status).not.toBe("success");
+  });
+});
+
+// The API mirrors the helper's write form (notkopieWriteLine in host-run.ts and
+// in deploy/helpers/cockpit-host-run). Both are run against the same lines: the
+// API's answer, and whether the real helper refuses the run without the
+// operator's approval. Mutating, no return path, a way back outside the
+// exception grammar: a line that is not a write line ends in preflight_failed,
+// so nothing runs.
+describe("cockpit-host-run: the emergency copy's write form, API and helper alike", () => {
+  const BA = "/usr/local/sbin/cockpit-borg-action";
+  const HOST_ED = "AAAAC3NzaC1lZDI1NTE5AAAAIN6ozvbdb2yydn++xCqkJerYAJ4ncwWMngu2TK6pioSV";
+  const HOST_ECDSA = "AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBEi6EfcxxOu4ysxTh+bH8YmZRxdSAHwRwZxPGKMmTdLYe6gEULszjwKlOviHTHKVRinp0J6XJkYq4ecmUYBfMo4=";
+  const lines: Array<[string, boolean]> = [
+    [`${BA} notkopie key`, true],
+    [`${BA} notkopie init`, true],
+    [`${BA} notkopie create`, true],
+    [`\t  ${BA} notkopie create   `, true],
+    [`${BA} notkopie trust ssh-ed25519 ${HOST_ED}`, true],
+    [`${BA} notkopie trust ecdsa-sha2-nistp256 ${HOST_ECDSA}`, true],
+    [`${BA} notkopie status`, false],
+    [`${BA} notkopie list`, false],
+    [`${BA} notkopie check`, false],
+    [`${BA} notkopie probe`, false],
+    [`${BA} notkopie stop`, false],
+    [`${BA} status`, false],
+    [`${BA} notkopie prune`, false],
+    [`${BA} notkopie Create`, false],
+    [`${BA}  notkopie create`, false],
+    [`${BA} notkopie create --repair`, false],
+    [`${BA} notkopie create; echo x`, false],
+    [`${BA} notkopie create | cat`, false],
+    [`true && ${BA} notkopie create`, false],
+    [`# ${BA} notkopie create`, false],
+    ["cockpit-borg-action notkopie create", false],
+    [`/tmp/cockpit-borg-action notkopie create`, false],
+    [`${BA} notkopie trust ssh-rsa ${HOST_ED}`, false],
+    [`${BA} notkopie trust ssh-ed25519 ${HOST_ECDSA}`, false],
+    [`${BA} notkopie trust ssh-ed25519 ${HOST_ED.slice(0, -4)}`, false],
+    [`${BA} notkopie trust ecdsa-sha2-nistp256 ${HOST_ECDSA.slice(0, -2)}5=`, false],
+    [`${BA} notkopie trust ssh-ed25519 ${HOST_ED}=`, false],
+    [`${BA} notkopie trust ssh-ed25519 ${HOST_ED} box`, false],
+    [`${BA} notkopie trust ssh-ed25519`, false],
+    [`${BA} notkopie trust constructor ${HOST_ED}`, false],
+  ];
+  const noReturnPath = { STUB_BORG_RESULT: "exit-code", STUB_BORG_AGE_HOURS: "50" };
+  for (const [line, write] of lines) {
+    it(`${write ? "a write line" : "no write line"}: ${JSON.stringify(line.length > 90 ? `${line.slice(0, 90)}…` : line)}`, () => {
+      expect(notkopieWriteLine(line.trim())).toBe(write);
+      const probe = manifest({ steps: [{ name: "line", run: line, timeoutSeconds: 60 }], checks: [{ name: "c", run: "true", timeoutSeconds: 30 }], rollback: ["nothing to undo"] });
+      const out = run(["start"], request(probe), noReturnPath);
+      if (write) {
+        expect(out.code).toBe(77);
+        expect(out.stderr).toContain("emergency-copy write verbs");
+      } else {
+        expect(out.code).toBe(0);
+        const { state } = status();
+        expect(state.status).toBe("preflight_failed");
+        expect(state.steps.every((step: { status: string }) => step.status === "pending")).toBe(true);
+      }
     });
   }
 });

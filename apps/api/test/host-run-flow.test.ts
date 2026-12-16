@@ -3,7 +3,7 @@ import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import net from "node:net";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { agentPromptLimit } from "../src/agent-broker.js";
 import { createApp, verifierInstruction } from "../src/app.js";
@@ -26,6 +26,22 @@ const cleanup: Array<() => void | Promise<void>> = [];
 
 afterEach(async () => {
   for (const step of cleanup.splice(0).reverse()) await step();
+  bypass.policy = false;
+});
+
+// runHostRun asks the bolts a second time, after the policy. To see that second
+// place on its own, a test can let the policy wave a plan through (as if it had
+// lost its bolts); everything else stays the real module.
+const bypass = vi.hoisted(() => ({ policy: false }));
+vi.mock("../src/host-run.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../src/host-run.js")>();
+  return {
+    ...actual,
+    hostRunPolicy: (...args: Parameters<typeof actual.hostRunPolicy>) => {
+      const policy = actual.hostRunPolicy(...args);
+      return bypass.policy ? { ...policy, zone: "yellow" as const, allowed: true, status: "ready" as const, reason: "policy without its bolts (test)" } : policy;
+    },
+  };
 });
 
 function listen(socketPath: string, answer: (request: Record<string, any>) => Record<string, unknown>): Promise<Array<Record<string, any>>> {
@@ -574,6 +590,52 @@ describe("host door through the API", () => {
     const start = flow.executorCalls.find((call) => call.payload.action === "host.run")!;
     expect(start.payload.envelope).toMatchObject({ operatorApproved: true });
     expect(start.payload.envelope.gatePassed).toBeUndefined();
+  });
+
+  // Jochen 15.12.2026, card t_ca88f6db: a write line of the emergency copy
+  // (cockpit-borg-action notkopie key|trust|init|create) waits for the operator,
+  // even declared contained and passed by the doorkeeper.
+  const BA = "/usr/local/sbin/cockpit-borg-action";
+  const copyRun = { version: "cockpit-host-run/v1", name: "notkopie", purpose: "emergency copy to the box", mutates: true,
+    steps: [{ name: "copy", run: `${BA} notkopie create` }], checks: [{ name: "running", run: `${BA} notkopie status` }],
+    rollback: [`${BA} notkopie stop`], risk: ["contained"] };
+
+  it("keeps an emergency-copy write line for the operator although the doorkeeper passed it, and runs it after the approval", async () => {
+    const flow = await setup({ plan: planWith(copyRun), doorkeeper: "VERDICT: pass\nNOTES: typed emergency copy" });
+    const job = await flow.submit();
+    expect(job.status).toBe("blocked_user_approval");
+    const policy = job.output?.policy as { reason: string; evidence: string[] };
+    expect(policy.reason).toContain("emergency-copy write verbs need the operator's approval");
+    expect(policy.evidence).toContain(`emergency-copy write line: ${BA} notkopie create`);
+    expect((job.output?.envelope as Record<string, unknown>).gatePassed).toBeUndefined();
+    expect(flow.executorCalls.some((call) => call.payload.action === "host.run")).toBe(false);
+
+    const approved = await flow.app.inject({ method: "POST", url: `/api/hermes/jobs/${job.id}/approval`, headers: { cookie: flow.cookie }, payload: { decision: "approved", reason: "the copy to the box is wanted" } });
+    expect(approved.statusCode).toBe(202);
+    expect((await flow.settled(job.id)).status).toBe("completed");
+    const start = flow.executorCalls.find((call) => call.payload.action === "host.run")!;
+    expect(start.payload.envelope).toMatchObject({ operatorApproved: true });
+  });
+
+  it.each([
+    ["an emergency-copy write line", copyRun, "writes through the emergency copy"],
+    ["a declared risk", { ...hostRun, risk: ["exposure"] }, "declares risk exposure"],
+  ])("runHostRun keeps %s for the operator even when the policy lets it through", async (_label, manifest, message) => {
+    bypass.policy = true;
+    const flow = await setup({ plan: planWith(manifest), doorkeeper: "VERDICT: pass" });
+    const job = await flow.submit();
+    expect((job.output?.envelope as Record<string, unknown>).gatePassed).toBe(true);
+    expect(job.status).not.toBe("completed");
+    expect(JSON.stringify(job.output)).toContain(message);
+    expect(flow.executorCalls.some((call) => call.payload.action === "host.run")).toBe(false);
+  });
+
+  it("starts a run with only the emergency copy's reading verbs on the doorkeeper's pass", async () => {
+    const reading = { ...copyRun, mutates: false, steps: [{ name: "read", run: `${BA} notkopie status\n${BA} notkopie list` }] };
+    const flow = await setup({ plan: planWith(reading), doorkeeper: "VERDICT: pass" });
+    const job = await flow.submit();
+    expect(job.status).toBe("completed");
+    expect(flow.executorCalls.find((call) => call.payload.action === "host.run")!.payload.envelope).toMatchObject({ gatePassed: true });
   });
 
   it("runs James' job after Jochen's admin approval, in the session James owns", async () => {

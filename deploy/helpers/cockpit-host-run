@@ -34,7 +34,9 @@
 //                      Notfall-Abschalten, die Reparatur des Backups selbst und
 //                      die Notkopie (nur anfügendes Repo auf der Box) —
 //                      jeder Schritt, jede Prüfung und jeder Rückweg in einer
-//                      festen Grammatik; der Snapshot bleibt Pflicht;
+//                      festen Grammatik; der Snapshot bleibt Pflicht. Die
+//                      Schreibverben der Notkopie öffnen in jedem Lauf nur
+//                      mit operatorApproved (verifyRequest);
 //                lab0  das borg-Ziel, kein borg-Client, ohne Hoster: ein lokaler
 //                      Host-Snapshot (cockpit-host-snapshot: /etc, Paketstand,
 //                      Unit-Zustände). Die Daten deckt er nicht ab — darum
@@ -210,6 +212,13 @@ function verifyRequest(request, { checkExpiry }) {
   const risks = manifest.risk.filter((risk) => risk !== "contained");
   if (risks.length > 0 && envelope.operatorApproved !== true) {
     fail(`the run declares risk ${risks.join(", ")} and needs the operator's approval`, 77);
+  }
+  // Notkopie (Jochen 15.12.2026, Karte t_ca88f6db): ein Lauf mit einer Zeile in
+  // der Schreibform (key, trust, init, create) öffnet nur mit operatorApproved —
+  // gleich welches Risiko er erklärt und ob der Rückweg jung ist. Lesende Verben
+  // und der Rückweg `notkopie stop` bleiben frei.
+  if (envelope.operatorApproved !== true && notkopieWriteLines(manifest).length > 0) {
+    fail("emergency-copy write verbs (cockpit-borg-action notkopie key|trust|init|create) need the operator's approval", 77);
   }
   return { manifest, envelope };
 }
@@ -902,6 +911,8 @@ function repairLine(line, where) {
 // Prüfungen nur lesend; der Rückweg ist `notkopie stop` (stoppt nur die Unit der
 // Notkopie, löscht nichts). Kein anderes Verb des Helfers, kein systemctl, keine
 // Shell. Der Helfer selbst kennt kein prune/compact/delete und nie das Lab0-Repo.
+// Die Ausnahme hebt nur die Rückweg-Prüfung auf: jede Schreibzeile verlangt
+// trotzdem Jochens Freigabe (verifyRequest, notkopieWriteLines).
 const NOTKOPIE_READ = ["status", "list", "check", "probe"];
 const NOTKOPIE_WRITE = ["key", "init", "create"];
 // Host-Schlüssel der Box im SSH-Wire-Format: Typname und feste Länge — dieselbe
@@ -918,12 +929,30 @@ function notkopieHostKey(type, b64) {
   if (raw.toString("base64") !== b64) return false;
   return raw.length === form.bytes && raw.toString("hex").startsWith(form.prefix);
 }
+// Die Schreibform der Notkopie: key, init, create und trust <typ> <base64> —
+// ganze, getrimmte Zeile, exakter Vergleich. Dieselbe Form fragt verifyRequest
+// (nur mit operatorApproved) und spiegelt notkopieWriteLine in
+// apps/api/src/host-run.ts (Test: host-run-helper.test.ts fährt beide gegen
+// dieselben Zeilen).
+function notkopieWriteLine(line) {
+  if (NOTKOPIE_WRITE.some((verb) => line === `${BORG_ACTION_BIN} notkopie ${verb}`)) return true;
+  const m = line.match(/^\/usr\/local\/sbin\/cockpit-borg-action notkopie trust (\S+) (\S+)$/);
+  return Boolean(m && line.startsWith(`${BORG_ACTION_BIN} `) && notkopieHostKey(m[1], m[2]));
+}
+// Jede Zeile in der Schreibform der Notkopie, in Schritten, Prüfungen und
+// Rückweg — gleich ob der Lauf die Ausnahme ist oder ein gewöhnlicher Lauf.
+function notkopieWriteLines(manifest) {
+  const lines = (text) => (typeof text === "string" ? text.split("\n").map((line) => line.trim()).filter(Boolean) : []);
+  return [
+    ...manifest.steps.flatMap((step) => lines(step.run)),
+    ...manifest.checks.flatMap((check) => lines(check.run)),
+    ...manifest.rollback.flatMap(lines),
+  ].filter(notkopieWriteLine);
+}
 function copyLine(line, where) {
   const notkopie = (verbs) => verbs.some((verb) => line === `${BORG_ACTION_BIN} notkopie ${verb}`);
   if (where === "step") {
-    if (notkopie(NOTKOPIE_WRITE)) return { ok: true, copy: true };
-    const m = line.match(/^\/usr\/local\/sbin\/cockpit-borg-action notkopie trust (\S+) (\S+)$/);
-    if (m && line.startsWith(`${BORG_ACTION_BIN} `) && notkopieHostKey(m[1], m[2])) return { ok: true, copy: true };
+    if (notkopieWriteLine(line)) return { ok: true, copy: true };
     if (notkopie(NOTKOPIE_READ) || line === `${BORG_ACTION_BIN} status`) return { ok: true };
   } else if (where === "check") {
     if (notkopie(NOTKOPIE_READ) || line === `${BORG_ACTION_BIN} status`) return { ok: true };

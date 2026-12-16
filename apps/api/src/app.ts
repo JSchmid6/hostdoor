@@ -110,6 +110,7 @@ import {
   hostRunPlannerContract,
   hostRunPolicy,
   hostRunRisksNeedingApproval,
+  hostRunCopyWritesNeedingApproval,
   hostRunResultText,
   hostRunSafetyRecord,
   intentHostRunManifest,
@@ -2559,6 +2560,8 @@ export async function createApp(options: AppOptions = {}) {
     // Risk bolt (host-run.ts): a declared risk beyond "contained" waits for the operator too.
     const risks = hostRunRisksNeedingApproval(manifest);
     if (risks.length > 0 && !envelope.operatorApproved) throw new Error(`the host run declares risk ${risks.join(", ")} and runs only with the operator's approval`);
+    // Emergency-copy write lines wait for the operator too, whatever the declared risk.
+    if (hostRunCopyWritesNeedingApproval(manifest).length > 0 && !envelope.operatorApproved) throw new Error("the host run writes through the emergency copy (cockpit-borg-action notkopie key|trust|init|create) and runs only with the operator's approval");
     const started = await startHostRunWhenFree(envelope, manifest);
     const startedAt = Date.now();
     // Recorded on the job, so an API restart (a reboot step restarts it too)

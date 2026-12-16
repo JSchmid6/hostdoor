@@ -363,6 +363,14 @@ gibt, die auseinanderlaufen kann. Drei Stellen fragen sie:
 3. der Root-Helfer (`verifyRequest`), beim Start und bei jeder Fortsetzung: ohne
    `operatorApproved` Abbruch mit Code 77. Ein Manifest ohne `risk`-Liste ist ungültig (64).
 
+**Schreibverben der Notkopie** (16.12.2026, `doc/setup/notkopie.md`, „Schreibende Läufe“): dieselben drei
+Stellen verlangen `operatorApproved` für jeden Lauf mit einer Zeile in der Schreibform der Notkopie
+(`/usr/local/sbin/cockpit-borg-action notkopie key|init|create`, `… notkopie trust <typ> <base64>`; ganze,
+getrimmte Zeile, exakter Vergleich, in Schritten, Prüfungen und Rückweg) — gleich welches `risk` erklärt
+ist und ob der Rückweg jung ist (`hostRunCopyWritesNeedingApproval` in der Policy und in `runHostRun`,
+`notkopieWriteLines` im Helfer). Lesende Verben und `notkopie stop` bleiben frei; eine Zeile mit Zusatz ist
+gewöhnliche Shell für den Türsteher.
+
 Unbekannte Klassen schließen zu: ein `risk`-Eintrag außerhalb der vier Klassen (`"network"`,
 `"Exposure"`) oder ein `risk`, das keine Liste ist, macht das Manifest ungültig, statt still
 zu `contained` zu werden. Fehlt `risk` ganz, setzt die API `["contained"]` (Planer-Vertrag).
@@ -656,13 +664,15 @@ was **vollständig** in der Grammatik steht: jede Zeile jedes Schritts, jeder Pr
 Rückwegs (ein Rückweg-Eintrag darf Formen mit ` && ` reihen) ist genau eine der Formen — ganze
 Zeile, keine Shell-Zeichen, keine Variablen, kein Neustart. Ein einziger fremder Befehl, und der
 Lauf ist ein gewöhnlicher Lauf. Schloss, Türsteher, Backup-Riegel, Risiko-Riegel und Snapshot
-gelten unverändert; das Protokoll nennt `net exception <art>`, der Laufzustand `netException`.
+gelten unverändert; das Protokoll nennt `net exception <art>`, der Laufzustand `netException`. Die
+Ausnahme hebt nur die Rückweg-Prüfung auf: die Schreibverben der Notkopie (`key`, `trust`, `init`,
+`create`) starten in jedem Lauf nur mit Jochens Freigabe (Abschnitt 2b).
 
 | Ausnahme | Schritte | Prüfungen | Rückweg |
 |---|---|---|---|
 | `emergency-shutdown` (Notfall-Abschalten) | `a2dissite [-q] <site>`, `systemctl stop <unit>`, `systemctl reload apache2`, `apache2ctl configtest\|-t\|-S` | `[! ] systemctl is-active --quiet <unit>`, `test [! ]-e /etc/apache2/sites-enabled/<site>.conf`, `apache2ctl …` | `a2ensite [-q] <site>`, `systemctl start <unit>`, `systemctl reload apache2` — zu **jedem** abgeschalteten Site/Dienst der passende |
 | `backup-repair` (Reparatur des Backups) | `/usr/local/sbin/cockpit-borg-action db-access ensure` oder `… db-access adopt` (Pflicht, eins davon), `… db-access status\|check`, `… status`, `systemctl start borgmatic.service` | `… db-access status\|check`, `… status`, `! systemctl is-failed --quiet borgmatic.service`, `systemctl is-active --quiet borgmatic.timer` | `… db-access restore` |
-| `emergency-copy` (Notkopie auf die Box) | `/usr/local/sbin/cockpit-borg-action notkopie key\|init\|create` oder `… notkopie trust <ssh-ed25519\|ecdsa-sha2-nistp256> <base64>` (Pflicht, wenigstens eins; der Host-Schlüssel muss Typ, Länge und Wire-Format bestehen), `… notkopie status\|list\|check\|probe`, `… status` | `… notkopie status\|list\|check\|probe`, `… status` | `… notkopie stop` |
+| `emergency-copy` (Notkopie auf die Box) | `/usr/local/sbin/cockpit-borg-action notkopie key\|init\|create` oder `… notkopie trust <ssh-ed25519\|ecdsa-sha2-nistp256> <base64>` (Pflicht, wenigstens eins; der Host-Schlüssel muss Typ, Länge und Wire-Format bestehen; **jede dieser Zeilen nur mit Jochens Freigabe**, 2b), `… notkopie status\|list\|check\|probe`, `… status` | `… notkopie status\|list\|check\|probe`, `… status` | `… notkopie stop` |
 
 Gestoppt werden darf nur, was auf der **Positivliste** steht (Zweitprüfung B3, 28.10.2026):
 Dienste, die eine einzelne Anwendung tragen — `php<Version>-fpm` (WordPress, Nextcloud), `coolwsd`
@@ -938,7 +948,7 @@ hebt. Der Normalfall ist Durchlaufen. Das gilt für beide Prüfungen: den Türst
 - INCOMPLETE ist nie ein Durchlass. James klärt die Ursache (Einsammeln reparieren, Lauf
   wiederholen) und reicht neu ein; kommt er nicht weiter, fragt er Jochen selbst.
 - Harte Blocker, die unabhängig vom Prüfergebnis zu Jochen gehen: Risiko-Riegel (Abschnitt 2b, erklärtes `exposure`/`data_loss`/
-  `identity_or_secret`, nur `host.run`); Code aus einem geprüften Repo, der nicht der geprüfte Stand ist
+  `identity_or_secret`, nur `host.run`); eine Schreibzeile der Notkopie (Abschnitt 2b, `notkopie key|trust|init|create`, nur `host.run`); Code aus einem geprüften Repo, der nicht der geprüfte Stand ist
   (Abschnitt 2, „Code aus geprüften Repos“, nur `host.run`); für die typisierten Türen die Plan-Policy (`evaluatePlanPolicy`: Risikozone rot, nicht autorisierte Capability, `shell.exception`, `borg.repair`).
 - Die Sicherungskette vor einem verändernden Lauf (borg-Prüfung, Snapshot) hängt nicht an dieser
   Matrix und bleibt unverändert.

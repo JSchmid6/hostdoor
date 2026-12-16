@@ -62,26 +62,52 @@ Zeile, exakter Vergleich, keine Shell-Zeichen):
 bestehen wie im Helfer (Typ, Länge, Wire-Präfix, kanonisches base64). Kein Neustart, kein anderes
 Verb, keine Mischung mit den anderen Ausnahmen. Der Maschinen-Snapshot bleibt Pflicht.
 
-Beispiel-Manifest (Erstlauf):
+### Schreibende Läufe: immer Jochens Klick (16.12.2026)
+
+Jeder Lauf mit einer Zeile in der **Schreibform** — `… notkopie key`, `… notkopie init`, `… notkopie create`,
+`… notkopie trust <typ> <base64>` — wartet auf Jochens Freigabe (`blocked_user_approval`, Freigabe-Link im
+Cockpit), **auch nach `pass` des Türstehers, gleich welches `risk` das Manifest erklärt und ob der Rückweg
+jung ist** (also auch in einem gewöhnlichen Lauf und in einem Lauf mit `mutates: false`). Anlass: Die
+Pre-install-Review des Selbstupdates auf 404fb04 (Jobs 58900a15 VPS, de290563 Box) fand, dass ein `create`
+mit `risk: ["contained"]` allein am Türsteher hinge; `trust` pinnt zudem einen Host-Schlüssel, den der
+Anfragende liefert. Gefragt wird an denselben drei Stellen wie beim Risiko-Riegel (`doc/setup/host-run.md`, 2b):
+
+1. `hostRunPolicy` (`hostRunCopyWritesNeedingApproval` in `apps/api/src/host-run.ts`): aus `pass` wird
+   `blocked_user_approval` mit dem Grund „emergency-copy write verbs need the operator's approval“ und je
+   Zeile dem Beleg `emergency-copy write line: …`; bei einem Befund oder Filter-Stopp steht der Grund dabei,
+   eine unvollständige Prüfung bleibt `blocked_prerequisite`. Kein Formfehler: Jochen kann klicken.
+2. `runHostRun` in der API (`apps/api/src/app.ts`) vor dem Aufruf des Executors.
+3. der Root-Helfer `cockpit-host-run` (`verifyRequest`, beim Start und bei jeder Fortsetzung): ohne
+   `operatorApproved` Abbruch mit Code 77, bevor etwas angelegt ist.
+
+Erkannt wird genau die Schreibform der Ausnahme: ganze, getrimmte Zeile, exakter Vergleich, bei `trust`
+mit der Prüfung des Host-Schlüssels (Typ, Länge, Wire-Präfix, kanonisches base64) — in Schritten,
+Prüfungen und Rückweg. Die API spiegelt die Funktion `notkopieWriteLine` des Helfers (der Helfer ist ein
+Skript und lässt sich nicht einbinden); `host-run-helper.test.ts` fährt beide gegen dieselben Zeilen. Eine
+Zeile mit Zusatz (`… create; …`, `… create --x`, `true && … create`) ist keine Notkopie-Zeile, sondern
+gewöhnliche Shell und Sache des Türstehers, wie bisher. Frei bleiben die lesenden Verben
+(`status|list|check|probe`, `… status`) und der Rückweg `notkopie stop`.
+
+Reihenfolge in der Praxis, jeder schreibende Lauf mit Freigabe-Link:
+
+| Lauf | Schritte | `risk` | Freigabe |
+|---|---|---|---|
+| 1 | `notkopie key` → öffentliche Zeile für die Box | `["contained"]` | Jochens Klick |
+| 2 | Box vorbereiten (unten, über die Tür der Box), Host-Schlüssel der Box ablesen (`/etc/ssh/ssh_host_ed25519_key.pub`) | — | wie jeder Box-Lauf |
+| 3 | `notkopie trust <typ> <base64>` und `notkopie init` | `["contained"]` | Jochens Klick |
+| 4 | `notkopie create`; Fortschritt `status`, danach `check` und `probe` (lesend, frei) | `["exposure"]` | Jochens Klick |
+
+Beispiel-Manifest (Lauf 4, die Kopie):
 
 ```json
-{"version":"cockpit-host-run/v1","name":"notkopie erstlauf","purpose":"…","mutates":true,
- "steps":[{"name":"schlüssel","run":"/usr/local/sbin/cockpit-borg-action notkopie key","timeoutSeconds":120},
-          {"name":"host pinnen","run":"/usr/local/sbin/cockpit-borg-action notkopie trust ssh-ed25519 AAAA…","timeoutSeconds":60},
-          {"name":"repo","run":"/usr/local/sbin/cockpit-borg-action notkopie init","timeoutSeconds":600},
-          {"name":"sichern","run":"/usr/local/sbin/cockpit-borg-action notkopie create","timeoutSeconds":600}],
+{"version":"cockpit-host-run/v1","name":"notkopie create","purpose":"…","mutates":true,
+ "steps":[{"name":"sichern","run":"/usr/local/sbin/cockpit-borg-action notkopie create","timeoutSeconds":600}],
  "checks":[{"name":"läuft","run":"/usr/local/sbin/cockpit-borg-action notkopie status","timeoutSeconds":600}],
  "rollback":["/usr/local/sbin/cockpit-borg-action notkopie stop"],"risk":["exposure"]}
 ```
 
-`risk` ist `["exposure"]`, sobald `create` im Lauf steht: alle Daten des VPS gehen an ein neues Ziel. Folge:
-der Risiko-Riegel (`hostRunRisksNeedingApproval` in `apps/api/src/host-run.ts`, im Helfer `cockpit-host-run`
-vor dem Start) schickt den Lauf auch nach `pass` des Türstehers zu Jochen, ein Klick im Cockpit. Das ist
-gewollt. Läufe nur mit `key`, `trust`, `init` und lesenden Verben bleiben `["contained"]`.
-
-Reihenfolge in der Praxis: (1) Lauf mit `key` → öffentliche Zeile; (2) Box vorbereiten (unten), Host-
-Schlüssel der Box ablesen (`/etc/ssh/ssh_host_ed25519_key.pub` über die Tür der Box); (3) Lauf mit
-`trust` und `init`; (4) Lauf mit `create`; Fortschritt `status`, danach `check` und `probe`.
+`risk` ist `["exposure"]`, sobald `create` im Lauf steht: alle Daten des VPS gehen an ein neues Ziel. Der
+Klick hängt daran nicht mehr (die Schreibzeile verlangt ihn ohnehin), die ehrliche Erklärung bleibt.
 
 ## Box-Seite (über die Tür der Box, kein eigener Helfer)
 
@@ -145,4 +171,7 @@ nie und gibt den privaten Teil nie aus, `trust` pinnt einmal und lehnt Abweichun
 borgmatic-Aufruf nur mit allen drei `--override` (Notkopie-Ziel, eigener `ssh_command`, `after_backup=[]`), nie prune/compact/delete/
 `--repair`, nie das Lab0-Repo, `create` als eigene Unit unter der Sperre, `stop`, `check`, `probe`.
 `apps/api/test/host-run-helper.test.ts`: die Ausnahme `emergency-copy` (positiv und 23 Formen nah
-daran, die keine sind).
+daran, die keine sind), jede Schreibzeile ohne `operatorApproved` → 77 (auch `contained`, im gewöhnlichen
+Lauf, in Prüfung, Rückweg und lesendem Lauf, nach einem Neustart), lesende Verben und `stop` frei, und die
+Schreibform von API und Helfer gegen dieselben 30 Zeilen. `apps/api/test/host-run.test.ts` (Policy) und
+`apps/api/test/host-run-flow.test.ts` (Weg durch die API, `runHostRun` einzeln mit einer Policy ohne Riegel).

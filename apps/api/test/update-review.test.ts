@@ -49,8 +49,9 @@ const NONCE = "feedfacecafebeef";
 // door's recent record (t_f9c7dcec, +~0.5 kB). 19_200 since G9 also names the host-run
 // package, the files of reviewed repositories and the record's room (merge of main into
 // t_befe7fc7, card t_8e0fab89, +~0.6 kB). 19_250 since G5 names the third net exception,
-// emergency-copy (card t_ca88f6db, +18 bytes).
-const SMALL_PASS = 19_250;
+// emergency-copy (card t_ca88f6db, +18 bytes). 19_550 since G5 and G10 name that the
+// emergency copy's write verbs start only with operatorApproved (card t_e4956352, +251 bytes).
+const SMALL_PASS = 19_550;
 
 function section(path: string, lines: string[]): { path: string; text: string } {
   return { path, text: `${[`diff --git a/${path} b/${path}`, "--- a/" + path, "+++ b/" + path, ...lines].join("\n")}\n` };
@@ -164,6 +165,9 @@ describe("self-update pre-install review", () => {
     expect(text).toMatch(/G6 Secrets: [^\n]*redacted line by line/);
     expect(text).toMatch(/G9 Doorkeeper: [^\n]*stays isolated[^\n]*A pass counts only with complete material/);
     expect(text).toMatch(/G10 Backups and declared risk: [^\n]*starts only with operatorApproved[^\n]*The doorkeeper recognizes it on the whole plan[^\n]*no text pattern decides it[^\n]*Risk bolt[^\n]*three places/);
+    // The emergency copy's write verbs (card t_ca88f6db): operator only, at the same three places.
+    expect(text).toMatch(/G5 [^\n]*emergency-copy of doc\/setup\/host-run\.md, fixed forms only; the emergency copy's write verbs start only with operatorApproved, see G10\)/);
+    expect(text).toMatch(/G10 [^\n]*Risk bolt[^\n]*and so does every run with an emergency-copy write line \(cockpit-borg-action notkopie key\|trust\|init\|create, whatever its declared risk\), asked at three places \(hostRunRisksNeedingApproval and hostRunCopyWritesNeedingApproval in the policy, runHostRun, the root helper's verifyRequest\); dropping one of them/);
     // The answer format still takes any guarantee number, two digits included.
     const answer = parseUpdateReviewAnswer("VERDICT: flag\nFINDING: bolt\nGUARANTEE: G10\nFILE: deploy/helpers/cockpit-host-run:120\nCODE: x\nREASON: y\nSEVERITY: high");
     expect(answer.findings[0].guarantee).toBe("G10");
@@ -187,10 +191,10 @@ describe("self-update pre-install review", () => {
     const path = "apps/api/src/hermes-security.ts";
     const hunk = (index: number) => [`@@ -${index * 100 + 1},40 +${index * 100 + 1},40 @@`, ...Array.from({ length: 40 }, (_, line) => `+h${index} l${line} ${"x".repeat(60)}`)];
     const big = section(path, Array.from({ length: 6 }, (_, index) => hunk(index)).flat());
-    // 24_500: the room for one hunk next to the instructions, kept when G9 grew (t_befe7fc7, 23_400 since the renewal rule, 23_900 since the chain rule, t_f9c7dcec, 24_500 since the package, reviewed files and the record's room, t_8e0fab89).
-    const { prompts, coverage } = buildUpdateReviewPrompt([diff({ excerpt: [big] })], { nonce: NONCE, limit: 24_500 });
+    // 24_500: the room for one hunk next to the instructions, kept when G9 grew (t_befe7fc7, 23_400 since the renewal rule, 23_900 since the chain rule, t_f9c7dcec, 24_500 since the package, reviewed files and the record's room, t_8e0fab89; 24_800 since G5/G10 name the emergency copy's write verbs, t_e4956352).
+    const { prompts, coverage } = buildUpdateReviewPrompt([diff({ excerpt: [big] })], { nonce: NONCE, limit: 24_800 });
     expect(prompts.length).toBeGreaterThan(1);
-    expect(prompts.every((prompt) => Buffer.byteLength(prompt) <= 24_500)).toBe(true);
+    expect(prompts.every((prompt) => Buffer.byteLength(prompt) <= 24_800)).toBe(true);
     expect(coverage[0]).toMatchObject({ incomplete: [], cut: [], omitted: [] });
     // Every hunk exactly once, whole, with the file header in every part.
     for (let index = 0; index < 6; index += 1) {
@@ -299,9 +303,9 @@ describe("self-update pre-install review", () => {
       "doc/a.md", "apps/api/src/app.ts", "package-lock.json", "Dockerfile.web", "apps/api/package.json", "ops/cockpit-capability-action.mjs", "deploy/systemd/x.service",
     ].map((path) => ({ path, text: "" })), UPDATE_KINDS.self.supplementary).map((item) => item.path))
       .toEqual(["Dockerfile.web", "apps/api/package.json", "ops/cockpit-capability-action.mjs", "deploy/systemd/x.service", "package-lock.json", "apps/api/src/app.ts", "doc/a.md"]);
-    // 40_600 (was 40_000): the deploy script and the test file still share the first pass when G9 grew (package, reviewed files, record's room; t_8e0fab89).
-    const { prompts, coverage } = buildUpdateReviewPrompt([runnerOrder], { nonce: NONCE, limit: 40_600 });
-    expect(prompts.every((prompt) => Buffer.byteLength(prompt) <= 40_600)).toBe(true);
+    // 40_600 (was 40_000): the deploy script and the test file still share the first pass when G9 grew (package, reviewed files, record's room; t_8e0fab89). 40_900 since G5/G10 name the emergency copy's write verbs (t_e4956352).
+    const { prompts, coverage } = buildUpdateReviewPrompt([runnerOrder], { nonce: NONCE, limit: 40_900 });
+    expect(prompts.every((prompt) => Buffer.byteLength(prompt) <= 40_900)).toBe(true);
     // Every file complete, the deploy script in front of the test file.
     expect(coverage[0]).toMatchObject({ incomplete: [], cut: [], omitted: [] });
     const all = prompts.join("\n");
@@ -381,8 +385,8 @@ describe("self-update pre-install review", () => {
     const many = Array.from({ length: 6 }, (_, index) => section(`apps/api/src/part-${index}.ts`, ["@@ -1,100 +1,100 @@", ...Array.from({ length: 100 }, (_, line) => `+${index} ${line} ${"p".repeat(60)}`)]));
     const capped = buildUpdateReviewPrompt([diff({
       files: many.map((item) => ({ status: "M", path: item.path, added: 100, deleted: 100, class: "other" })), filesTotal: 6, focusAreas: [], excerpt: many,
-    // 25_600 (was 24_000): room for one part per pass kept when G9 grew (t_befe7fc7, 23_400 since the renewal rule; 25_600 since the package, reviewed files and the record's room, t_8e0fab89).
-    })], { nonce: NONCE, limit: 25_600, maxPasses: 2 });
+    // 25_600 (was 24_000): room for one part per pass kept when G9 grew (t_befe7fc7, 23_400 since the renewal rule; 25_600 since the package, reviewed files and the record's room, t_8e0fab89; 25_900 since G5/G10 name the emergency copy's write verbs, t_e4956352).
+    })], { nonce: NONCE, limit: 25_900, maxPasses: 2 });
     expect(capped.prompts).toHaveLength(2);
     expect(capped.coverage[0].incomplete.length).toBeGreaterThan(0);
     expect(capped.coverage[0].omitted).toEqual(capped.coverage[0].incomplete);
