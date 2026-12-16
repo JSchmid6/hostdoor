@@ -9,8 +9,11 @@ den Host: dieselbe Tür, dasselbe Schloss, derselbe Türsteher, derselbe Maschin
 entfallen. Ein altes oder unlesbares Backup verhindert seitdem nur die **automatische** Freigabe: ein
 Lauf ohne Rückweg geht mit Grund und Freigabelink an Jochen, sein Klick startet ihn
 (`doc/setup/host-run.md`, „Entscheidung 16.12.2026“, Backup-Riegel). Damit braucht die Notkopie keine
-eigene Grammatik mehr. Jede Schreibzeile (`key`, `trust`, `init`, `create`) läuft **nie automatisch**:
-ohne Rückweg hält sie der Backup-Riegel, mit Rückweg ihr erklärtes Risiko (unten).
+eigene Grammatik mehr. Ohne Rückweg läuft keine Schreibzeile (`key`, `trust`, `init`, `create`)
+automatisch: das hält der Backup-Riegel im Code (getestet). Mit Rückweg hält sie ihr erklärtes Risiko
+(unten) — das erklärt der Planer, und ob es zu den Schritten passt, prüft der Türsteher; eine
+deterministische Sperre gibt es dort bewusst nicht (keine Textmuster-Riegel, Freigabe-Markierung im
+Helfer verworfen, `doc/setup/borg-maintenance.md`).
 
 ## Was die Notkopie ist
 
