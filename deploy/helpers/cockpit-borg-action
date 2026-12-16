@@ -1891,6 +1891,7 @@ notkopie_create() { # Sicherung als eigene, abgelöste Unit starten (ohne Warten
   systemd-run --quiet --collect --unit="$unit" \
     --description="Cockpit borg notkopie (append-only copy to the box)" \
     --property=Type=exec --property=RuntimeMaxSec="$NOTKOPIE_RUN_TIMEOUT" \
+    --property=PrivateTmp=yes \
     --property=Nice=10 --property=IOSchedulingClass=best-effort --property=IOSchedulingPriority=7 \
     --setenv="COCKPIT_BORG_ACTION_IN_UNIT=$unit" \
     -- "$BORG_ACTION_SELF" --payload notkopie-create || rc=$?

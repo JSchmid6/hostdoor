@@ -111,8 +111,16 @@ entfernen — die Daten auf der Platte bleiben (löschen nur Jochen).
   eine zweite Kopie schafft.
 * Der Erstlauf (rund 600 GB über WireGuard) dauert viele Stunden. Während er läuft, wartet das
   Nachtbackup an der Sperre (es scheitert ohnehin, solange Lab0 aus ist); `stop` beendet ihn.
-* borgmatic-Hooks der Konfiguration (z. B. Meldungen nach dem Lauf) laufen auch bei der Notkopie —
-  die Konfiguration liest der Helfer nicht, er kann sie nicht ausnehmen.
+* borgmatic-Hooks der Konfiguration laufen auch bei der Notkopie — die Konfiguration liest der
+  Helfer nicht, er kann sie nicht ausnehmen. Konkret auf dem VPS:
+  * `before_backup` schreibt DB-Dumps (`mysqldump --all-databases`, `pg_dump`) nach
+    `/tmp/backup_dumps`. Die Notkopie-Unit läuft deshalb wie `borgmatic.service` mit
+    `PrivateTmp=yes`: die Dumps liegen nur im privaten /tmp der Unit und verschwinden mit ihr,
+    nie lesbar im Host-/tmp.
+  * `after_backup` schreibt den Marker `.last-backup` ins Mailarchiv-Volume. Das Mailarchiv löscht
+    auf dem IMAP-Server nur bei frischem Marker — **nach einer erfolgreichen Notkopie löscht es dort
+    also wieder.** Vertretbar, denn die Notkopie enthält das Mailarchiv; die Mail liegt dann aber nur
+    im Volume und auf der einen Box-Platte (append-only), nicht mehr auf dem IMAP-Server.
 * Ist Lab0 wieder da, bleibt die Notkopie eine zweite Kopie; ob sie weiterläuft (eigener Timer) oder
   stillgelegt wird, entscheidet Jochen.
 

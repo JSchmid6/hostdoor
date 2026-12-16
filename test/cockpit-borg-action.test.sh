@@ -2147,6 +2147,10 @@ assert_out "Unit benannt" "Unit: $PREFIX-notkopie-"
 assert_out "Rückweg genannt" "notkopie stop"
 NK_UNIT="$(sed -n 's/^Unit: //p' <<<"$OUT")"
 grep -F -- "--unit=$NK_UNIT" "$WORK/systemd-run.log" | grep -qF -- '--property=Nice=10' && ok "create-Unit mit Nice=10" || bad "create-Unit ohne Nice=10"
+# B1 (t_cc8f6363): die before_backup-Hooks schreiben DB-Dumps nach /tmp/backup_dumps —
+# wie das Nachtbackup (borgmatic.service PrivateTmp=yes) nur in ein privates /tmp,
+# das mit der Unit verschwindet, nie lesbar ins Host-/tmp.
+grep -F -- "--unit=$NK_UNIT" "$WORK/systemd-run.log" | grep -qF -- '--property=PrivateTmp=yes' && ok "create-Unit mit PrivateTmp=yes (Dumps nie im Host-/tmp)" || bad "create-Unit ohne PrivateTmp=yes — DB-Dumps landen im Host-/tmp"
 grep -F -- "--unit=$NK_UNIT" "$WORK/systemd-run.log" | grep -qF -- '--payload notkopie-create' && ok "Nutzlast notkopie-create" || bad "Nutzlast fehlt"
 grep -F -- "--unit=$NK_UNIT" "$WORK/systemd-run.log" | grep -qF -- '--wait' && bad "create wartet (soll abgelöst laufen)" || ok "create läuft abgelöst (ohne --wait)"
 wait_for_file "$WORK/nk-holding" 100 && ok "borgmatic create läuft in der Unit" || bad "borgmatic create nicht gestartet"

@@ -35,7 +35,7 @@ Planer ──► Plan mit einem ```host-run-Manifest (cockpit-host-run/v1)
               prüft das Schloss, legt /var/lib/wireguard-ops-cockpit/host-runs/<job>/ an,
               startet die Unit cockpit-host-run-<job> und kehrt sofort zurück
         ──► Unit: Netz je Instanzrolle (VPS: Rückweg = letztes erfolgreiches borg-Backup ≤ 30 h,
-              sonst nur die zwei typisierten Ausnahmen; Snapshot beim Hoster.
+              sonst nur die drei typisierten Ausnahmen; Snapshot beim Hoster.
               Lab0: lokaler Host-Snapshot). Schritte. Prüfschritte.
         ──► API folgt mit host.status, danach unabhängige Verifikation wie bisher
 ```
@@ -635,7 +635,7 @@ stoppte jeden verändernden Lauf. Die Rolle ändert nur den Text, nie Schloss, N
    „Finished borgmatic…“-Zeile, die systemd nur beim erfolgreichen Ende der oneshot-Unit
    schreibt (borgmatic exit 0: Dumps, Archiv, Prüfung). Ein späterer gescheiterter Lauf
    (`last_run_result`) nimmt diesen Rückweg nicht weg; er steht im Protokoll, sperrt aber nicht.
-   Fehlt der Rückweg, läuft nur eine der zwei Ausnahmen unten, sonst `preflight_failed`.
+   Fehlt der Rückweg, läuft nur eine der drei Ausnahmen unten, sonst `preflight_failed`.
 2. `cockpit-vps-snapshot create cockpit-run-<job> --wait 900`: Maschinen-Snapshot beim Hoster;
    ist das Kontingent voll, rotiert das Werkzeug den ältesten cockpit-eigenen Snapshot. Er ist
    auch für die Ausnahmen Pflicht.

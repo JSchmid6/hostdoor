@@ -432,8 +432,9 @@ describe("cockpit-host-run: safety net", () => {
   });
 });
 
-// Die zwei festen Ausnahmen ohne Rückweg (Jochen 28.10.2026, t_30c9ea52):
-// Notfall-Abschalten und die Reparatur des Backups — nur ganz in ihrer Grammatik.
+// Die drei festen Ausnahmen ohne Rückweg (Jochen 28.10.2026, t_30c9ea52; Notkopie
+// 15.12.2026, t_ca88f6db): Notfall-Abschalten, die Reparatur des Backups und die
+// append-only Notkopie auf die Box — nur ganz in ihrer Grammatik.
 describe("cockpit-host-run: net exceptions without a return path", () => {
   const noReturnPath = { STUB_BORG_RESULT: "exit-code", STUB_BORG_AGE_HOURS: "50" };
   const BA = "/usr/local/sbin/cockpit-borg-action";
