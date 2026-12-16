@@ -1654,9 +1654,17 @@ sources_restore() {
 #     --restrict-to-repository …` (doc/setup/notkopie.md): mit diesem Schlüssel
 #     kann dort niemand löschen, auch dieser Helfer nicht.
 #   * borgmatic läuft mit der vorhandenen Konfiguration (Quellen, Musterdatei,
-#     DB-Hooks, Passphrase) und genau zwei --override: `repositories` ist NUR
-#     das Notkopie-Ziel (Label notkopie), `ssh_command` nimmt den eigenen
-#     Schlüssel und den gepinnten Host-Schlüssel. Das Lab0-Repo steht in keinem
+#     before_backup-Hooks mit den DB-Dumps, Passphrase) und genau drei
+#     --override: `repositories` ist NUR das Notkopie-Ziel (Label notkopie),
+#     `ssh_command` nimmt den eigenen Schlüssel und den gepinnten
+#     Host-Schlüssel, `after_backup=[]` leert den Hook nach dem Lauf. Der
+#     schreibt auf dem VPS den Marker `.last-backup` ins Mailarchiv-Volume,
+#     und das Mailarchiv löscht auf dem IMAP-Server nur bei frischem Marker.
+#     Der Marker heisst „Nachtbackup nach Lab0 frisch“ und kommt nur vom
+#     Nachtbackup. Gemessen mit borgmatic 1.8.3 an der flachen Konfiguration
+#     (wie live): mit der Override läuft before_backup, after_backup nicht.
+#     Beim alten Layout (location:/hooks:) greift keine der drei Overrides,
+#     auch `repositories` nicht; der VPS hat das flache Layout. Das Lab0-Repo steht in keinem
 #     Aufruf; config.yaml und kein Schlüssel werden gelesen (borgmatic benutzt
 #     sie selbst). Gemessen mit borgmatic 1.8.3 (16.12.2026, borg als Attrappe):
 #     rcreate → `borg init --encryption repokey-blake2 --append-only <notkopie>`
@@ -1728,7 +1736,8 @@ notkopie_borgmatic() { # notkopie_borgmatic <aktion> [argumente…]
   done
   borgmatic "$action" "$@" \
     --override "repositories=[{\"path\": \"$NOTKOPIE_REPO\", \"label\": \"$NOTKOPIE_LABEL\"}]" \
-    --override "ssh_command=$(notkopie_ssh)" 7>&- 8>&- 9>&-
+    --override "ssh_command=$(notkopie_ssh)" \
+    --override "after_backup=[]" 7>&- 8>&- 9>&-
 }
 
 # Ausgaben schwärzen wie die Tür (Zuweisungen an Namen, die nach Geheimnis

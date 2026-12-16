@@ -16,11 +16,13 @@ Rückweg-Prüfung lässt genau diese Grammatik durch (`doc/setup/host-run.md`, �
 | Verschlüsselung | `repokey-blake2`, eigener Repo-Schlüssel (liegt im Repo), Passphrase aus der vorhandenen borgmatic-Konfiguration |
 | SSH | eigener Schlüssel `/etc/cockpit-notkopie/id_ed25519` (0600 root, Verzeichnis 0700), gepinnter Host-Schlüssel `/etc/cockpit-notkopie/known_hosts`, `StrictHostKeyChecking=yes`, `BatchMode=yes` |
 | Schutz auf der Box | `authorized_keys` erzwingt `borg serve --append-only --restrict-to-repository /mnt/notkopie/vps-borg` mit `restrict`: mit diesem Schlüssel erreicht niemand ein anderes Repo oder eine Shell, und nichts wird endgültig gelöscht (borg 1.x, append-only: ein delete/prune über diesen Schlüssel schreibt nur neue Transaktionen, die alten Segmente bleiben und lassen sich zurückrollen; compact räumt nichts ab) |
-| Inhalt | dieselben Quellen (config.yaml + `cockpit-sources.patterns`) und dieselben DB-Dumps (borgmatic-Hooks) wie das Nachtbackup |
+| Inhalt | dieselben Quellen (config.yaml + `cockpit-sources.patterns`) und dieselben DB-Dumps (`before_backup`-Hooks) wie das Nachtbackup |
+| Hooks danach | `after_backup` ist per `--override after_backup=[]` leer: der Mailarchiv-Marker `.last-backup` kommt nie aus der Notkopie (unten, „Grenzen“) |
 | Lab0-Repo | wird nie angesprochen; borgmatic läuft mit `--override repositories=[…nur Notkopie…]` |
 
 Der Helfer liest weder `/etc/borgmatic/config.yaml` noch einen Schlüssel; borgmatic benutzt beide
-selbst. Gemessen mit borgmatic 1.8.3 (borg als Attrappe, 16.12.2026): `rcreate` → `borg init
+selbst. Er übergibt genau drei `--override`: `repositories` (nur das Notkopie-Ziel), `ssh_command` (eigener
+Schlüssel, gepinnter Host) und `after_backup=[]`. Gemessen mit borgmatic 1.8.3 (borg als Attrappe, 16.12.2026): `rcreate` → `borg init
 --encryption repokey-blake2 --append-only <notkopie>` (ein vorhandenes Repo erkennt borgmatic und legt
 nichts an), `create` → `borg create … <notkopie>::{hostname}-{now} <Quellen>`, `check --only repository`
 → `borg check --repository-only <notkopie>`, `extract --archive latest` → `borg extract
@@ -69,8 +71,13 @@ Beispiel-Manifest (Erstlauf):
           {"name":"repo","run":"/usr/local/sbin/cockpit-borg-action notkopie init","timeoutSeconds":600},
           {"name":"sichern","run":"/usr/local/sbin/cockpit-borg-action notkopie create","timeoutSeconds":600}],
  "checks":[{"name":"läuft","run":"/usr/local/sbin/cockpit-borg-action notkopie status","timeoutSeconds":600}],
- "rollback":["/usr/local/sbin/cockpit-borg-action notkopie stop"],"risk":["contained"]}
+ "rollback":["/usr/local/sbin/cockpit-borg-action notkopie stop"],"risk":["exposure"]}
 ```
+
+`risk` ist `["exposure"]`, sobald `create` im Lauf steht: alle Daten des VPS gehen an ein neues Ziel. Folge:
+der Risiko-Riegel (`hostRunRisksNeedingApproval` in `apps/api/src/host-run.ts`, im Helfer `cockpit-host-run`
+vor dem Start) schickt den Lauf auch nach `pass` des Türstehers zu Jochen, ein Klick im Cockpit. Das ist
+gewollt. Läufe nur mit `key`, `trust`, `init` und lesenden Verben bleiben `["contained"]`.
 
 Reihenfolge in der Praxis: (1) Lauf mit `key` → öffentliche Zeile; (2) Box vorbereiten (unten), Host-
 Schlüssel der Box ablesen (`/etc/ssh/ssh_host_ed25519_key.pub` über die Tür der Box); (3) Lauf mit
@@ -111,16 +118,23 @@ entfernen — die Daten auf der Platte bleiben (löschen nur Jochen).
   eine zweite Kopie schafft.
 * Der Erstlauf (rund 600 GB über WireGuard) dauert viele Stunden. Während er läuft, wartet das
   Nachtbackup an der Sperre (es scheitert ohnehin, solange Lab0 aus ist); `stop` beendet ihn.
-* borgmatic-Hooks der Konfiguration laufen auch bei der Notkopie — die Konfiguration liest der
-  Helfer nicht, er kann sie nicht ausnehmen. Konkret auf dem VPS:
+* Die Konfiguration liest der Helfer nicht. Ihre `before_backup`-Hooks laufen bei der Notkopie mit,
+  `after_backup` leert er per `--override`. Konkret auf dem VPS:
   * `before_backup` schreibt DB-Dumps (`mysqldump --all-databases`, `pg_dump`) nach
     `/tmp/backup_dumps`. Die Notkopie-Unit läuft deshalb wie `borgmatic.service` mit
     `PrivateTmp=yes`: die Dumps liegen nur im privaten /tmp der Unit und verschwinden mit ihr,
     nie lesbar im Host-/tmp.
-  * `after_backup` schreibt den Marker `.last-backup` ins Mailarchiv-Volume. Das Mailarchiv löscht
-    auf dem IMAP-Server nur bei frischem Marker — **nach einer erfolgreichen Notkopie löscht es dort
-    also wieder.** Vertretbar, denn die Notkopie enthält das Mailarchiv; die Mail liegt dann aber nur
-    im Volume und auf der einen Box-Platte (append-only), nicht mehr auf dem IMAP-Server.
+  * `after_backup` schreibt im Nachtbackup den Marker `.last-backup` ins Mailarchiv-Volume. Das
+    Mailarchiv löscht auf dem IMAP-Server nur bei frischem Marker. **Die Notkopie leert `after_backup`**
+    (`--override after_backup=[]`, jeder borgmatic-Aufruf des Helfers): Der Marker bleibt dem
+    Nachtbackup vorbehalten, er heisst „Nachtbackup nach Lab0 frisch“. Das IMAP-Löschen bleibt aus,
+    bis das Nachtbackup nach Lab0 wieder läuft.
+  * Weitere Hooks (`on_error`, `before_everything`, `after_everything`, Monitoring) hat die VPS-Konfiguration
+    nicht (live gelesen 16.12.2026). Kommt einer dazu, läuft er bei der Notkopie mit.
+  * Die Overrides setzen das flache Layout voraus (Schlüssel auf oberster Ebene, so ist die VPS-Konfiguration).
+    Mit dem alten Layout (`location:`/`storage:`/`hooks:`) überschreibt borgmatic 1.8.3 die Werte aus diesen
+    Abschnitten wieder: gemessen greifen dann weder `after_backup=[]` noch `repositories`. Die
+    Konfiguration bleibt deshalb flach.
 * Ist Lab0 wieder da, bleibt die Notkopie eine zweite Kopie; ob sie weiterläuft (eigener Timer) oder
   stillgelegt wird, entscheidet Jochen.
 
@@ -128,7 +142,7 @@ entfernen — die Daten auf der Platte bleiben (löschen nur Jochen).
 
 `test/cockpit-borg-action.test.sh` (Abschnitte „notkopie“): Grammatik und Herkunft, `key` überschreibt
 nie und gibt den privaten Teil nie aus, `trust` pinnt einmal und lehnt Abweichungen ab, jeder
-borgmatic-Aufruf nur mit beiden `--override` gegen das Notkopie-Ziel, nie prune/compact/delete/
+borgmatic-Aufruf nur mit allen drei `--override` (Notkopie-Ziel, eigener `ssh_command`, `after_backup=[]`), nie prune/compact/delete/
 `--repair`, nie das Lab0-Repo, `create` als eigene Unit unter der Sperre, `stop`, `check`, `probe`.
 `apps/api/test/host-run-helper.test.ts`: die Ausnahme `emergency-copy` (positiv und 23 Formen nah
 daran, die keine sind).
