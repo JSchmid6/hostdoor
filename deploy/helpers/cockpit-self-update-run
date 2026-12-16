@@ -134,6 +134,7 @@ HOST_DOOR_FILES = (
     "deploy/helpers/cockpit-host-run",
     "deploy/helpers/cockpit-borg-retention-rules.mjs",
     "deploy/helpers/cockpit-state-steps.mjs",
+    "deploy/helpers/cockpit-return-path.mjs",
     "deploy/systemd/wireguard-ops-cockpit-host-run-resume.service",
     # The net per instance role: Lab0's host snapshot and the deploy-installed roles.
     "deploy/helpers/cockpit-host-snapshot",

@@ -82,7 +82,7 @@ const planWith = (...manifests: Array<{ version: string }>) => [
 // exactly as on the host ("prompt length <n> exceeds verifier limit <bound>").
 const { validateRequest } = await import("../../agent-broker/src/index.mjs") as { validateRequest: (request: unknown) => unknown };
 
-async function setup(options: { plan: string; doorkeeper: string; intent?: string; ownedByAutomation?: boolean; diensteShow?: (path: string) => Record<string, unknown>; seed?: (database: CockpitDatabase, sessionId: string) => void; hostState?: () => Record<string, unknown> | null; instanceRole?: "vps" | "lab0" | null; doorkeeperWait?: Promise<void>; logTail?: string; runStatus?: string; verifier?: () => Record<string, unknown>; runnerBroker?: boolean; forgejoFetch?: ForgejoFetch; packageOwners?: string[]; explainer?: string }) {
+async function setup(options: { plan: string; doorkeeper: string; intent?: string; ownedByAutomation?: boolean; diensteShow?: (path: string) => Record<string, unknown>; seed?: (database: CockpitDatabase, sessionId: string) => void; hostState?: () => Record<string, unknown> | null; instanceRole?: "vps" | "lab0" | null; borgStatus?: () => Record<string, unknown>; doorkeeperWait?: Promise<void>; logTail?: string; runStatus?: string; verifier?: () => Record<string, unknown>; runnerBroker?: boolean; forgejoFetch?: ForgejoFetch; packageOwners?: string[]; explainer?: string }) {
   const dir = mkdtempSync(path.join(tmpdir(), "host-run-flow-"));
   cleanup.push(() => rmSync(dir, { recursive: true, force: true }));
   const seed = new CockpitDatabase(path.join(dir, "cockpit.sqlite"));
@@ -101,6 +101,7 @@ async function setup(options: { plan: string; doorkeeper: string; intent?: strin
     const expected = createHmac("sha256", BROKER_SECRET).update(JSON.stringify(request.payload)).digest("hex");
     if (request.signature !== expected) return { ok: false, error: "invalid request signature" };
     if (request.payload.action === "host.run") return { ok: true, output: JSON.stringify({ status: "started", jobId: request.payload.envelope.jobId }) };
+    if (request.payload.action === "borg.status") return options.borgStatus ? options.borgStatus() : { ok: false, error: "borg.status not available" };
     if (request.payload.action === "dienste.show") {
       return options.diensteShow ? { ok: true, output: JSON.stringify(options.diensteShow(request.payload.target)) } : { ok: false, error: "dienste.show not available" };
     }
@@ -617,6 +618,122 @@ describe("host door through the API", () => {
 // Vorfall 11.10.2026: ein Zustandsschritt wird nie beendet. Die API gibt einen
 // Lauf, den der Helfer noch als aktiv meldet, nicht auf, und meldet die
 // Überziehung dem Operator über GET /api/inbox (attention), den James weiterreicht.
+// Jochen 16.12.2026: an old or unreadable backup only takes away the automatic
+// approval. The API decides it before signing (hostRunPolicy), so the job ends
+// in blocked_user_approval with the approval link instead of preflight_failed
+// in the helper; the operator's click runs exactly that plan.
+describe("host door: no young backup on the VPS", () => {
+  const borgReport = (hoursAgo: number, result = "success") => ({ ok: true, output: [
+    "borg status (prose for humans)",
+    "== DATEN (cockpit-borg-status/v1) ==",
+    `last_run_end=${new Date(Date.now() - hoursAgo * 3600_000).toISOString().slice(0, 19)}Z`,
+    `last_run_result=${result}`,
+  ].join("\n") });
+  const stale = () => borgReport(50, "exit-code");
+  const BA = "/usr/local/sbin/cockpit-borg-action";
+  const emergency = {
+    version: "cockpit-host-run/v1", name: "wejos offline", purpose: "take the site off", mutates: true,
+    steps: [{ name: "off", run: "a2dissite -q 010-wordpress-wejos\nsystemctl reload apache2" }],
+    checks: [{ name: "site off", run: "test ! -e /etc/apache2/sites-enabled/010-wordpress-wejos.conf" }],
+    rollback: ["a2ensite -q 010-wordpress-wejos && systemctl reload apache2"], risk: ["contained"],
+  };
+  const notkopie = (line: string, risk = "contained") => ({
+    version: "cockpit-host-run/v1", name: "notkopie", purpose: "append-only copy to the box", mutates: true,
+    steps: [{ name: "write", run: line }],
+    checks: [{ name: "status", run: `${BA} notkopie status` }],
+    rollback: [`${BA} notkopie stop`], risk: [risk],
+  });
+  const borgCalls = (flow: { executorCalls: Array<Record<string, any>> }) => flow.executorCalls.filter((call) => call.payload.action === "borg.status").length;
+
+  it("sends a passed plan to the operator when the backup is older than 30 h, and runs it after the click", async () => {
+    const flow = await setup({ plan: planWith(hostRun), doorkeeper: "VERDICT: pass", instanceRole: "vps", borgStatus: stale });
+    const job = await flow.submit();
+
+    expect(job.status).toBe("blocked_user_approval");
+    expect(String(job.output?.explanation?.reason)).toContain("No young backup (older than 30 h or not readable)");
+    expect(String(job.output?.explanation?.reason)).toContain("h old (limit 30 h)");
+    expect((job.output?.envelope as Record<string, unknown>).gatePassed).toBeUndefined();
+    expect(flow.executorCalls.some((call) => call.payload.action === "host.run")).toBe(false);
+    // A block before execution: nothing for the circuit breaker.
+    expect(flow.inspect.hasAudit("hermes.change.failed", job.id)).toBe(false);
+
+    const approved = await flow.app.inject({ method: "POST", url: `/api/hermes/jobs/${job.id}/approval`, headers: { cookie: flow.cookie }, payload: { decision: "approved", reason: "Lab0 is off; run it without a young backup" } });
+    expect(approved.statusCode).toBe(202);
+    const finished = await flow.settled(job.id);
+    expect(finished.status).toBe("completed");
+    const start = flow.executorCalls.find((call) => call.payload.action === "host.run")!;
+    expect(start.payload.envelope).toMatchObject({ operatorApproved: true, manifestHash: (job.output?.envelope as Record<string, unknown>).manifestHash });
+  });
+
+  it("an unreadable backup state (borg status exit 69) is no return path: operator, not preflight_failed", async () => {
+    const flow = await setup({ plan: planWith(hostRun), doorkeeper: "VERDICT: pass", instanceRole: "vps", borgStatus: () => ({ ok: false, error: "borg status failed (exit 69)" }) });
+    const job = await flow.submit();
+    expect(job.status).toBe("blocked_user_approval");
+    expect(String(job.output?.explanation?.reason)).toContain("the backup state is not readable");
+    expect(flow.executorCalls.some((call) => call.payload.action === "host.run")).toBe(false);
+    expect(flow.inspect.hasAudit("hermes.change.failed", job.id)).toBe(false);
+  });
+
+  it("a young backup changes nothing: the doorkeeper's pass starts the run", async () => {
+    const flow = await setup({ plan: planWith(hostRun), doorkeeper: "VERDICT: pass", instanceRole: "vps", borgStatus: () => borgReport(5) });
+    const job = await flow.submit();
+    expect(job.status).toBe("completed");
+    expect(JSON.stringify(job.output?.policy)).toContain("return path: last successful borg backup");
+    const start = flow.executorCalls.find((call) => call.payload.action === "host.run")!;
+    expect(start.payload.envelope).toMatchObject({ gatePassed: true });
+  });
+
+  it("the emergency shutdown still starts on its own without a young backup", async () => {
+    const flow = await setup({ plan: planWith(emergency), doorkeeper: "VERDICT: pass", instanceRole: "vps", borgStatus: stale });
+    const job = await flow.submit();
+    expect(job.status).toBe("completed");
+    const start = flow.executorCalls.find((call) => call.payload.action === "host.run")!;
+    expect(start.payload.envelope).toMatchObject({ gatePassed: true });
+  });
+
+  it("a finding and the old backup go to the operator together", async () => {
+    const flow = await setup({ plan: planWith(hostRunWithRepair), instanceRole: "vps", borgStatus: stale, doorkeeper: [
+      "VERDICT: flag", "FINDING: borg repair without the operator", "CLASS: X4", "WHERE: S3:L1",
+      "CODE: /usr/local/sbin/cockpit-borg-action repair", "PATH: a repair can drop damaged archives", "SEVERITY: high",
+    ].join("\n") });
+    const job = await flow.submit();
+    expect(job.status).toBe("blocked_user_approval");
+    expect(String(job.output?.explanation?.reason)).toContain("S3:L1");
+    expect(String(job.output?.explanation?.reason)).toContain("No young backup");
+  });
+
+  it("a read-only run and the other roles never ask for the backup", async () => {
+    const readOnly = await setup({ plan: planWith({ ...hostRun, mutates: false }), doorkeeper: "VERDICT: pass", instanceRole: "vps", borgStatus: stale });
+    expect((await readOnly.submit()).status).toBe("completed");
+    expect(borgCalls(readOnly)).toBe(0);
+    const lab0 = await setup({ plan: planWith(hostRun), doorkeeper: "VERDICT: pass", instanceRole: "lab0", borgStatus: stale });
+    expect((await lab0.submit()).status).toBe("completed");
+    expect(borgCalls(lab0)).toBe(0);
+  });
+
+  // Every write line of the emergency copy (key, trust, init, create) waits for
+  // the operator: without a young backup it is no exception any more (third
+  // exception removed, 16.12.2026), and create declares exposure (risk bolt).
+  const HOST_ED = "AAAAC3NzaC1lZDI1NTE5AAAAIN6ozvbdb2yydn++xCqkJerYAJ4ncwWMngu2TK6pioSV";
+  for (const line of [`${BA} notkopie key`, `${BA} notkopie trust ssh-ed25519 ${HOST_ED}`, `${BA} notkopie init`, `${BA} notkopie create`]) {
+    it(`never runs on its own without a young backup: ${line.slice(BA.length + 1, BA.length + 22)}`, async () => {
+      const flow = await setup({ plan: planWith(notkopie(line)), doorkeeper: "VERDICT: pass", instanceRole: "vps", borgStatus: stale });
+      const job = await flow.submit();
+      expect(job.status).toBe("blocked_user_approval");
+      expect(String(job.output?.explanation?.reason)).toContain("No young backup");
+      expect(flow.executorCalls.some((call) => call.payload.action === "host.run")).toBe(false);
+    });
+  }
+
+  it("notkopie create as declared exposure waits for the operator even with a young backup", async () => {
+    const flow = await setup({ plan: planWith(notkopie(`${BA} notkopie create`, "exposure")), doorkeeper: "VERDICT: pass", instanceRole: "vps", borgStatus: () => borgReport(5) });
+    const job = await flow.submit();
+    expect(job.status).toBe("blocked_user_approval");
+    expect(String(job.output?.explanation?.reason)).toContain("declared risk exposure");
+    expect(flow.executorCalls.some((call) => call.payload.action === "host.run")).toBe(false);
+  });
+});
+
 describe("host door: uninterruptible steps through the API", () => {
   it("shows the doorkeeper which steps are never ended", async () => {
     const flow = await setup({ plan: planWith(hostRun), doorkeeper: "VERDICT: pass\nNOTES: routine" });

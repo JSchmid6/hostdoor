@@ -138,6 +138,8 @@ readonly TABLE=(
   "deploy/helpers/cockpit-host-run|$LIB/cockpit-host-run.mjs|755"
   # Zustandsschritte nie mittendrin abbrechen: die eine Erkennung, die der Helfer importiert.
   "deploy/helpers/cockpit-state-steps.mjs|$LIB/cockpit-state-steps.mjs|644"
+  # Rückweg-Regel (Backup ≤ 30 h, die zwei festen Ausnahmen): die eine Quelle für Helfer und API.
+  "deploy/helpers/cockpit-return-path.mjs|$LIB/cockpit-return-path.mjs|644"
   "deploy/systemd/wireguard-ops-cockpit-host-run-resume.service|$UNITS/wireguard-ops-cockpit-host-run-resume.service|644"
   # Instanzrolle der Tür (Netz je Rolle, doc/setup/host-run.md): vps = borg-Frische +
   # Hoster-Snapshot. Ohne diese Datei scheitert jeder verändernde Lauf im Preflight.

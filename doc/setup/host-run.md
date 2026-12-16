@@ -35,7 +35,8 @@ Planer ──► Plan mit einem ```host-run-Manifest (cockpit-host-run/v1)
               prüft das Schloss, legt /var/lib/wireguard-ops-cockpit/host-runs/<job>/ an,
               startet die Unit cockpit-host-run-<job> und kehrt sofort zurück
         ──► Unit: Netz je Instanzrolle (VPS: Rückweg = letztes erfolgreiches borg-Backup ≤ 30 h,
-              sonst nur die drei typisierten Ausnahmen; Snapshot beim Hoster.
+              sonst nur mit Jochens Freigabe oder als eine der zwei typisierten Ausnahmen;
+              Snapshot beim Hoster.
               Lab0: lokaler Host-Snapshot). Schritte. Prüfschritte.
         ──► API folgt mit host.status, danach unabhängige Verifikation wie bisher
 ```
@@ -635,7 +636,9 @@ stoppte jeden verändernden Lauf. Die Rolle ändert nur den Text, nie Schloss, N
    „Finished borgmatic…“-Zeile, die systemd nur beim erfolgreichen Ende der oneshot-Unit
    schreibt (borgmatic exit 0: Dumps, Archiv, Prüfung). Ein späterer gescheiterter Lauf
    (`last_run_result`) nimmt diesen Rückweg nicht weg; er steht im Protokoll, sperrt aber nicht.
-   Fehlt der Rückweg, läuft nur eine der drei Ausnahmen unten, sonst `preflight_failed`.
+   Fehlt der Rückweg (Backup zu alt **oder nicht lesbar**, etwa `borg status` mit exit 69), läuft
+   ein Lauf nur mit Jochens Freigabe (`operatorApproved`) oder als eine der zwei Ausnahmen unten
+   (Backup-Riegel, Entscheidung 16.12.2026, unten).
 2. `cockpit-vps-snapshot create cockpit-run-<job> --wait 900`: Maschinen-Snapshot beim Hoster;
    ist das Kontingent voll, rotiert das Werkzeug den ältesten cockpit-eigenen Snapshot. Er ist
    auch für die Ausnahmen Pflicht.
@@ -650,8 +653,36 @@ dessen Streuung und die Laufzeit (Start 00:07–02:26, Dauer bis ~1 h). Fällt e
 sperrt die Tür also spätestens am Morgen danach, nicht erst Tage später; ein einmaliger
 Fehlschlag kurz nach einem guten Lauf (ein Zusatzlauf) sperrt nicht.
 
-**Drei feste Ausnahmen ohne Rückweg** (`netException` in `cockpit-host-run`; die dritte, die
-Notkopie, seit 15.12.2026, `doc/setup/notkopie.md`). Erkannt wird nur,
+**Entscheidung 16.12.2026 (Jochen): ein altes Backup verhindert nur die automatische Freigabe.**
+Seit dem 14.12. ist Lab0 aus, jedes Nachtbackup scheitert, und die Tür brach jeden ändernden Lauf
+hart ab (`preflight_failed — borg status failed (exit 69); nothing was executed`), auch einen, den
+Jochen ausdrücklich wollte. Jetzt gilt (**Backup-Riegel**):
+
+- Die **API** entscheidet es vor dem Signieren (`hostRunPolicy` mit `hostRunReturnPath`,
+  `apps/api/src/host-run.ts`): auf der Rolle `vps` liest sie für jeden ändernden Lauf den
+  typisierten `borg.status`-Block (dieselbe Quelle wie der Helfer, dieselbe Regel aus
+  `deploy/helpers/cockpit-return-path.mjs`). Ist das Backup älter als 30 h oder der Zustand nicht
+  lesbar (keine Messung, kein `last_run_end`, Messung mit Befund), und ist der Lauf keine der zwei
+  Ausnahmen, wird auch ein `pass` des Türstehers zu `blocked_user_approval` mit dem Grund „No young
+  backup (older than 30 h or not readable): …“ und dem gewöhnlichen Freigabelink. Ein Befund und der
+  Riegel stehen zusammen im Grund; eine unvollständige Prüfung bleibt `blocked_prerequisite`.
+- Jochens Klick signiert denselben Plan mit `operatorApproved`; der **Helfer** startet ihn dann
+  trotz altem oder unlesbarem Backup (`netException: "operator-approved"` im Laufzustand, Protokoll
+  `net exception operator-approved`). Der Maschinen-Snapshot bleibt Pflicht; scheitert er, läuft
+  kein Schritt.
+- Ohne `operatorApproved` und ohne Ausnahme hält der Helfer weiter (`preflight_failed`) — die zweite
+  Prüfung, falls API und Helfer verschieden messen (das Backup altert zwischen Planen und Start).
+- Der Block entsteht vor der Ausführung und zählt darum **nicht** zum Circuit Breaker (der zählt
+  nur `hermes.change.failed`).
+- Gemessen wird mit `borgStatus.measure({ force: true })`: höchstens eine Messung je Minute, sonst
+  der letzte Stand. Ein älterer Stand kann das Alter nur überschätzen, nie unterschätzen.
+- Rollen `lab0` und `box` und lesende Läufe (`mutates: false`) fragen kein Backup ab.
+- Löschen, prunen, compacten von Backups bleibt wie bisher bei Jochen (Abschnitt 2a).
+
+**Zwei feste Ausnahmen ohne Rückweg** (`netException` in `deploy/helpers/cockpit-return-path.mjs`,
+die eine Quelle für Helfer und API; die dritte, `emergency-copy` für die Notkopie vom 15.12.2026,
+ist am 16.12.2026 wieder entfallen — ohne Rückweg wartet sie wie jeder Lauf auf Jochen,
+`doc/setup/notkopie.md`). Sie starten ohne Freigabe. Erkannt wird nur,
 was **vollständig** in der Grammatik steht: jede Zeile jedes Schritts, jeder Prüfung und jedes
 Rückwegs (ein Rückweg-Eintrag darf Formen mit ` && ` reihen) ist genau eine der Formen — ganze
 Zeile, keine Shell-Zeichen, keine Variablen, kein Neustart. Ein einziger fremder Befehl, und der
@@ -662,7 +693,6 @@ gelten unverändert; das Protokoll nennt `net exception <art>`, der Laufzustand 
 |---|---|---|---|
 | `emergency-shutdown` (Notfall-Abschalten) | `a2dissite [-q] <site>`, `systemctl stop <unit>`, `systemctl reload apache2`, `apache2ctl configtest\|-t\|-S` | `[! ] systemctl is-active --quiet <unit>`, `test [! ]-e /etc/apache2/sites-enabled/<site>.conf`, `apache2ctl …` | `a2ensite [-q] <site>`, `systemctl start <unit>`, `systemctl reload apache2` — zu **jedem** abgeschalteten Site/Dienst der passende |
 | `backup-repair` (Reparatur des Backups) | `/usr/local/sbin/cockpit-borg-action db-access ensure` oder `… db-access adopt` (Pflicht, eins davon), `… db-access status\|check`, `… status`, `systemctl start borgmatic.service` | `… db-access status\|check`, `… status`, `! systemctl is-failed --quiet borgmatic.service`, `systemctl is-active --quiet borgmatic.timer` | `… db-access restore` |
-| `emergency-copy` (Notkopie auf die Box) | `/usr/local/sbin/cockpit-borg-action notkopie key\|init\|create` oder `… notkopie trust <ssh-ed25519\|ecdsa-sha2-nistp256> <base64>` (Pflicht, wenigstens eins; der Host-Schlüssel muss Typ, Länge und Wire-Format bestehen), `… notkopie status\|list\|check\|probe`, `… status` | `… notkopie status\|list\|check\|probe`, `… status` | `… notkopie stop` |
 
 Gestoppt werden darf nur, was auf der **Positivliste** steht (Zweitprüfung B3, 28.10.2026):
 Dienste, die eine einzelne Anwendung tragen — `php<Version>-fpm` (WordPress, Nextcloud), `coolwsd`
@@ -680,6 +710,17 @@ demselben DocumentRoot), ist das Abschalten unwirksam — das beurteilt der Tür
 läuft nur in einem Lauf dieser Tür, nie über den Executor. Ebenso `notkopie` (Grammatik, Box-Seite
 und Grenzen: `doc/setup/notkopie.md`): ein zweites, nur anfügendes borg-Repo auf der Box mit eigenem
 SSH- und Repo-Schlüssel; der Helfer kennt dort kein prune/compact/delete und spricht das Lab0-Repo nie an.
+Seit 16.12.2026 ist sie keine Ausnahme mehr: jede Schreibzeile (`key`, `trust`, `init`, `create`)
+wartet ohne Rückweg auf Jochen (Backup-Riegel), und mit Rückweg über ihr erklärtes Risiko
+(`create` = `exposure`, `key`/`trust`/`init` = `identity_or_secret`, Risiko-Riegel).
+
+Ausrollen des Backup-Riegels (16.12.2026): Der Helfer importiert seit diesem Stand
+`cockpit-return-path.mjs`, das das **installierte** Deploy-Skript noch nicht kennt. Deshalb liegt die
+Änderung in zwei Commits wie beim Netz je Instanzrolle: der erste bringt Modul und Deploy-Tabellen
+(Helfer unverändert), der zweite den Helfer. Reihenfolge je Instanz: self.update auf den ersten
+Commit, dann self.update auf den Merge. Ein self.update direkt auf den Merge installiert den neuen
+Helfer ohne Modul (`ERR_MODULE_NOT_FOUND`, kein Lauf startet), bis ein weiterer self.update das
+neue Skript laufen lässt.
 
 **lab0**: Lab0 ist das borg-**Ziel**, kein borg-Client, und hat keinen Hoster — borg-Frische und
 Maschinen-Snapshot passen dort nicht (Lauf 98a12e31 vom 16.10.2026 scheiterte genau daran:
@@ -938,10 +979,12 @@ hebt. Der Normalfall ist Durchlaufen. Das gilt für beide Prüfungen: den Türst
 - INCOMPLETE ist nie ein Durchlass. James klärt die Ursache (Einsammeln reparieren, Lauf
   wiederholen) und reicht neu ein; kommt er nicht weiter, fragt er Jochen selbst.
 - Harte Blocker, die unabhängig vom Prüfergebnis zu Jochen gehen: Risiko-Riegel (Abschnitt 2b, erklärtes `exposure`/`data_loss`/
-  `identity_or_secret`, nur `host.run`); Code aus einem geprüften Repo, der nicht der geprüfte Stand ist
+  `identity_or_secret`, nur `host.run`); Backup-Riegel (Abschnitt 4, Rolle `vps`: ändernder Lauf ohne Backup ≤ 30 h oder mit
+  unlesbarem Zustand, außer Notfall-Abschalten und Backup-Reparatur, seit 16.12.2026, nur `host.run`); Code aus einem geprüften Repo, der nicht der geprüfte Stand ist
   (Abschnitt 2, „Code aus geprüften Repos“, nur `host.run`); für die typisierten Türen die Plan-Policy (`evaluatePlanPolicy`: Risikozone rot, nicht autorisierte Capability, `shell.exception`, `borg.repair`).
 - Die Sicherungskette vor einem verändernden Lauf (borg-Prüfung, Snapshot) hängt nicht an dieser
-  Matrix und bleibt unverändert.
+  Matrix; ohne jungen Rückweg startet der Helfer seit 16.12.2026 einen Lauf mit `operatorApproved`
+  (Backup-Riegel), der Snapshot bleibt Pflicht.
 - Wo Jochen entscheidet (`blocked_user_approval`), entscheidet er im Cockpit. Ausnahme:
   Klasse A auf der Box (seit 26.11.2026, Karte t_1e9bc441). Ein Lauf, der nur Wegwerf-Gäste oder Ports
   im Werkstatt-Netz `vmbr1` betrifft, nur X3-Befunde oder das Risiko `exposure` trägt und den der
@@ -976,7 +1019,8 @@ hebt. Der Normalfall ist Durchlaufen. Das gilt für beide Prüfungen: den Türst
 
 - `apps/api/test/host-run-helper.test.ts`: der echte Helfer mit Stubs für systemd-run,
   systemctl, borg und Snapshot — Schloss (Signatur, Ablauf, Drift, Capability), Netz (borg zu
-  alt/gescheitert, Snapshot scheitert, lesender Lauf; je Instanzrolle: vps unverändert, lab0 mit
+  alt/gescheitert/unlesbar (exit 69), mit `operatorApproved` läuft der Lauf trotzdem samt Snapshot,
+  ohne nicht; jede Notkopie-Schreibzeile ohne Rückweg ist keine Ausnahme; Snapshot scheitert, lesender Lauf; je Instanzrolle: vps unverändert, lab0 mit
   Host-Snapshot statt borg/Hoster — auch mit dem echten `cockpit-host-snapshot` —, Rolle fehlt,
   unbekannt, doppelt, schreibbar oder nur in der Umgebung → `preflight_failed`, Host-Snapshot
   scheitert oder fehlt → `preflight_failed`, nichts ausgeführt; lab0-Datensperre: ReadOnlyPaths an
@@ -1007,6 +1051,12 @@ hebt. Der Normalfall ist Durchlaufen. Das gilt für beide Prüfungen: den Türst
   gleicher Hash), ein Befund ohne Beleg stoppt ohne Freigabe-Angebot, zwei Manifeste werden
   abgelehnt; Überziehung am Job, im Audit und in `GET /api/inbox`; kein Zustandsschritt an den
   Runner.
+- `apps/api/test/host-run-flow.test.ts`, Block „no young backup on the VPS“ (16.12.2026): Backup 50 h alt
+  bzw. `borg.status` scheitert → `blocked_user_approval` statt Start, kein `hermes.change.failed`; nach
+  dem Klick läuft genau dieser Plan mit `operatorApproved`; junges Backup → `pass` startet;
+  Notfall-Abschalten startet ohne Rückweg; Befund und Riegel zusammen; lesend, `lab0` ohne Abfrage;
+  jede Notkopie-Schreibzeile ohne Rückweg und `create` als `exposure` mit Rückweg → Jochen.
+  `apps/api/test/host-run.test.ts` („hostRunReturnPath“): 29/31 h, keine Messung, Messung mit Befund.
 - `apps/api/test/host-run-resume.test.ts`: API-Neustart während eines Laufs (Broker als Fakes),
   auch wenn die API zwischen Start und Startmarke starb (`hostRunRequestedAt`).
 - `apps/executor-broker/test/index.test.mjs`: `host.run`/`host.status`, `dienste.show` (Pfadform).

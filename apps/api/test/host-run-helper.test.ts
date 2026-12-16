@@ -16,6 +16,7 @@ import { hostRunManifestHash, parseHostRunManifest } from "../src/host-run.js";
 
 const HELPER = fileURLToPath(new URL("../../../deploy/helpers/cockpit-host-run", import.meta.url));
 const STATE_STEPS = fileURLToPath(new URL("../../../deploy/helpers/cockpit-state-steps.mjs", import.meta.url));
+const RETURN_PATH = fileURLToPath(new URL("../../../deploy/helpers/cockpit-return-path.mjs", import.meta.url));
 const HOST_SNAPSHOT = fileURLToPath(new URL("../../../deploy/helpers/cockpit-host-snapshot", import.meta.url));
 const REPO = fileURLToPath(new URL("../../../", import.meta.url));
 const SECRET = "test-envelope-secret-0123456789";
@@ -109,6 +110,7 @@ beforeEach(() => {
   helper = path.join(dir, "cockpit-host-run.mjs");
   copyFileSync(HELPER, helper);
   copyFileSync(STATE_STEPS, path.join(dir, "cockpit-state-steps.mjs"));
+  copyFileSync(RETURN_PATH, path.join(dir, "cockpit-return-path.mjs"));
   // Steps run with a clean environment: the stubs carry their directory in their text.
   mkdirSync(path.join(dir, "bin"));
   write(path.join(dir, "bin", "dpkg"), [
@@ -161,6 +163,8 @@ beforeEach(() => {
   write(path.join(dir, "borg-status"), [
     "#!/bin/bash",
     "echo borg >> \"$STUB_DIR/borg.log\"",
+    // The situation of 16.12.2026: borg status itself fails (exit 69).
+    "[ -n \"$STUB_BORG_EXIT\" ] && { echo 'borg: repository not reachable' >&2; exit \"$STUB_BORG_EXIT\"; }",
     "end=${STUB_BORG_END:-$(date -u -d \"-${STUB_BORG_AGE_HOURS:-2} hours\" +%Y-%m-%dT%H:%M:%SZ)}",
     "echo '== DATEN (cockpit-borg-status/v1) =='",
     "echo \"last_run_end=$end\"",
@@ -415,6 +419,48 @@ describe("cockpit-host-run: safety net", () => {
     expect(existsSync(path.join(dir, "step-one"))).toBe(false);
   });
 
+  // Jochen 16.12.2026: an old or unreadable backup only takes away the automatic
+  // approval. A plan the operator approved (operatorApproved in the signed
+  // envelope) runs without a young backup — the machine snapshot is still taken.
+  it("runs an operator-approved plan without a young backup, with the machine snapshot", () => {
+    run(["start"], request(manifest(), { gatePassed: false, operatorApproved: true }), { STUB_BORG_RESULT: "exit-code", STUB_BORG_AGE_HOURS: "50" });
+    const { state, logTail } = status();
+    expect(state.status).toBe("success");
+    expect(state.netException).toBe("operator-approved");
+    expect(state.snapshot).toMatchObject({ kind: "machine", snapshotId: "snap-42" });
+    expect(logTail).toContain("net exception operator-approved: the operator approved exactly this plan");
+    expect(existsSync(path.join(dir, "step-one"))).toBe(true);
+  });
+
+  it("runs an operator-approved plan when borg status itself fails (exit 69)", () => {
+    run(["start"], request(manifest(), { operatorApproved: true }), { STUB_BORG_EXIT: "69" });
+    const { state, logTail } = status();
+    expect(state.status).toBe("success");
+    expect(state.netException).toBe("operator-approved");
+    expect(logTail).toContain("borg status failed (exit 69)");
+    expect(existsSync(path.join(dir, "step-one"))).toBe(true);
+  });
+
+  it("stops a plan that only passed the doorkeeper when borg status fails (exit 69) — no snapshot, no step", () => {
+    run(["start"], request(manifest()), { STUB_BORG_EXIT: "69" });
+    const { state } = status();
+    expect(state.status).toBe("preflight_failed");
+    expect(state.error).toContain("borg status failed (exit 69)");
+    expect(state.error).toContain("only the operator's approval or a fixed exception");
+    expect(state.netException).toBeNull();
+    expect(existsSync(path.join(dir, "step-one"))).toBe(false);
+    expect(existsSync(path.join(dir, "snapshot.log"))).toBe(false);
+  });
+
+  it("the machine snapshot stays mandatory for an operator-approved run without a young backup", () => {
+    writeFileSync(path.join(dir, "snapshot-fail"), "");
+    run(["start"], request(manifest(), { operatorApproved: true }), { STUB_BORG_AGE_HOURS: "50" });
+    const { state } = status();
+    expect(state.status).toBe("preflight_failed");
+    expect(state.error).toContain("the hoster API refused");
+    expect(existsSync(path.join(dir, "step-one"))).toBe(false);
+  });
+
   it("stops before any step when the machine snapshot fails", () => {
     writeFileSync(path.join(dir, "snapshot-fail"), "");
     run(["start"], request(manifest()));
@@ -432,9 +478,10 @@ describe("cockpit-host-run: safety net", () => {
   });
 });
 
-// Die drei festen Ausnahmen ohne Rückweg (Jochen 28.10.2026, t_30c9ea52; Notkopie
-// 15.12.2026, t_ca88f6db): Notfall-Abschalten, die Reparatur des Backups und die
-// append-only Notkopie auf die Box — nur ganz in ihrer Grammatik.
+// Die zwei festen Ausnahmen ohne Rückweg (Jochen 28.10.2026, t_30c9ea52):
+// Notfall-Abschalten und die Reparatur des Backups — nur ganz in ihrer Grammatik.
+// Die dritte, die Notkopie (15.12.2026), ist seit 16.12.2026 entfallen: ohne
+// Rückweg braucht sie die Freigabe des Operators wie jeder andere Lauf.
 describe("cockpit-host-run: net exceptions without a return path", () => {
   const noReturnPath = { STUB_BORG_RESULT: "exit-code", STUB_BORG_AGE_HOURS: "50" };
   const BA = "/usr/local/sbin/cockpit-borg-action";
@@ -591,66 +638,43 @@ describe("cockpit-host-run: net exceptions without a return path", () => {
     ...partial,
   });
 
-  it("the emergency copy runs without a young backup — the snapshot first, then exactly its typed steps", () => {
-    run(["start"], request(copy()), noReturnPath);
+  // Jede Schreibzeile der Notkopie (key, trust, init, create) läuft ohne Rückweg
+  // nie mehr ohne Jochen: keine Ausnahme, nur noch die Freigabe (16.12.2026).
+  const writes: Array<[string, string]> = [
+    ["key", `${BA} notkopie key`],
+    ["trust", `${BA} notkopie trust ssh-ed25519 ${HOST_ED}`],
+    ["trust (ecdsa)", `${BA} notkopie trust ecdsa-sha2-nistp256 ${HOST_ECDSA}`],
+    ["init", `${BA} notkopie init`],
+    ["create", `${BA} notkopie create`],
+  ];
+  for (const [what, line] of writes) {
+    it(`notkopie ${what} without a return path is no exception: nothing runs without the operator`, () => {
+      run(["start"], request(copy({ steps: [{ name: what, run: line, timeoutSeconds: 600 }] })), noReturnPath);
+      const { state } = status();
+      expect(state.status).toBe("preflight_failed");
+      expect(state.error).toContain("no return path");
+      expect(state.netException).toBeNull();
+      expect(state.steps[0].status).toBe("pending");
+      expect(existsSync(path.join(dir, "snapshot.log"))).toBe(false);
+    });
+  }
+
+  it("the emergency copy runs without a young backup once the operator approved it — the snapshot first", () => {
+    run(["start"], request(copy({ risk: ["exposure"] }), { gatePassed: false, operatorApproved: true }), noReturnPath);
     const { state, logTail } = status();
-    expect(state.netException).toBe("emergency-copy");
+    expect(state.netException).toBe("operator-approved");
     expect(state.snapshot).toMatchObject({ kind: "machine", snapshotId: "snap-42" });
-    expect(logTail).toContain("net exception emergency-copy: emergency copy to the append-only repository on the box");
+    expect(logTail).toContain("net exception operator-approved");
     // In the harness the real helper is absent: the typed step itself ran (and failed with 127).
     expect(state.steps[0].exitCode).toBe(127);
   });
 
-  const copies: Array<[string, () => Manifest]> = [
-    ["only create, status as check", () => copy({ steps: [{ name: "create", run: `${BA} notkopie create`, timeoutSeconds: 600 }] })],
-    ["trust with an ecdsa-sha2-nistp256 host key", () => copy({ steps: [{ name: "trust", run: `${BA} notkopie trust ecdsa-sha2-nistp256 ${HOST_ECDSA}`, timeoutSeconds: 60 }] })],
-    ["the read-only verbs as checks", () => copy({ checks: ["status", "list", "check", "probe"].map((verb) => ({ name: verb, run: `${BA} notkopie ${verb}`, timeoutSeconds: 600 })) })],
-    ["the plain helper status as a check", () => copy({ checks: [{ name: "s", run: `${BA} status`, timeoutSeconds: 300 }] })],
-  ];
-  for (const [what, build] of copies) {
-    it(`the emergency copy: ${what}`, () => {
-      run(["start"], request(build()), noReturnPath);
-      const { state } = status();
-      expect(state.netException).toBe("emergency-copy");
-      expect(state.snapshot).toMatchObject({ kind: "machine", snapshotId: "snap-42" });
-    });
-  }
-
-  const notCopies: Array<[string, () => Manifest]> = [
-    ["only reading, nothing written", () => copy({ steps: [{ name: "r", run: `${BA} notkopie status\n${BA} notkopie list`, timeoutSeconds: 300 }] })],
-    ["a read-only verb as the way back", () => copy({ rollback: [`${BA} notkopie status`] })],
-    ["another way back (db-access restore)", () => copy({ rollback: [`${BA} db-access restore`] })],
-    ["stop as a step instead of the way back", () => copy({ steps: [{ name: "c", run: `${BA} notkopie create\n${BA} notkopie stop`, timeoutSeconds: 600 }] })],
-    ["a writing verb as a check", () => copy({ checks: [{ name: "c", run: `${BA} notkopie create`, timeoutSeconds: 600 }] })],
-    ["prune", () => copy({ steps: [{ name: "p", run: `${BA} notkopie prune`, timeoutSeconds: 600 }] })],
-    ["compact", () => copy({ steps: [{ name: "c", run: `${BA} notkopie create\n${BA} notkopie compact`, timeoutSeconds: 600 }] })],
-    ["delete", () => copy({ steps: [{ name: "d", run: `${BA} notkopie delete`, timeoutSeconds: 600 }] })],
-    ["the old repository's repair", () => copy({ steps: [{ name: "c", run: `${BA} notkopie create\n${BA} repair`, timeoutSeconds: 600 }] })],
-    ["an extra argument", () => copy({ steps: [{ name: "c", run: `${BA} notkopie create --repair`, timeoutSeconds: 600 }] })],
-    ["a relative helper path", () => copy({ steps: [{ name: "c", run: "cockpit-borg-action notkopie create", timeoutSeconds: 600 }] })],
-    ["a copy of the helper under another path", () => copy({ steps: [{ name: "c", run: "/tmp/cockpit-borg-action notkopie create", timeoutSeconds: 600 }] })],
-    ["shell syntax on the line", () => copy({ steps: [{ name: "c", run: `${BA} notkopie create; touch /tmp/x`, timeoutSeconds: 600 }] })],
-    ["a pipe after the verb", () => copy({ steps: [{ name: "c", run: `${BA} notkopie create | tee /tmp/x`, timeoutSeconds: 600 }] })],
-    ["a foreign command beside it", () => copy({ steps: [{ name: "c", run: `${BA} notkopie create\nsystemctl start borgmatic.service`, timeoutSeconds: 600 }] })],
-    ["borg directly", () => copy({ steps: [{ name: "c", run: `${BA} notkopie key\nborg create ssh://notkopie@box/mnt/notkopie/vps-borg::x /etc`, timeoutSeconds: 600 }] })],
-    ["trust with a foreign key type", () => copy({ steps: [{ name: "t", run: `${BA} notkopie trust ssh-rsa ${HOST_ED}`, timeoutSeconds: 60 }] })],
-    ["trust with an ecdsa blob as ed25519", () => copy({ steps: [{ name: "t", run: `${BA} notkopie trust ssh-ed25519 ${HOST_ECDSA}`, timeoutSeconds: 60 }] })],
-    ["trust with a cut key", () => copy({ steps: [{ name: "t", run: `${BA} notkopie trust ssh-ed25519 ${HOST_ED.slice(0, -4)}`, timeoutSeconds: 60 }] })],
-    // "…Mo4=" → "…Mo5=": the same bytes, but padding bits set (not canonical).
-    ["trust with a non-canonical base64 tail", () => copy({ steps: [{ name: "t", run: `${BA} notkopie trust ecdsa-sha2-nistp256 ${HOST_ECDSA.slice(0, -2)}5=`, timeoutSeconds: 60 }] })],
-    ["trust with a third argument", () => copy({ steps: [{ name: "t", run: `${BA} notkopie trust ssh-ed25519 ${HOST_ED} box`, timeoutSeconds: 60 }] })],
-    ["mixed with the backup repair", () => copy({ steps: [{ name: "c", run: `${BA} notkopie create\n${BA} db-access ensure`, timeoutSeconds: 600 }] })],
-    ["a reboot", () => copy({ steps: [{ name: "c", run: `${BA} notkopie create`, timeoutSeconds: 600 }, { name: "reboot", reboot: true }] })],
-  ];
-  for (const [what, build] of notCopies) {
-    it(`no emergency copy without a return path: ${what}`, () => {
-      run(["start"], request(build()), noReturnPath);
-      const { state } = status();
-      expect(state.status).toBe("preflight_failed");
-      expect(state.netException).toBeNull();
-      expect(existsSync(path.join(dir, "snapshot.log"))).toBe(false);
-    });
-  }
+  it("notkopie create declared as exposure stays with the operator even with a young backup (risk bolt)", () => {
+    const out = run(["start"], request(copy({ risk: ["exposure"] })));
+    expect(out.code).not.toBe(0);
+    expect(out.stderr).toContain("exposure");
+    expect(existsSync(path.join(dir, "runs", "job-1"))).toBe(false);
+  });
 });
 
 // Netz je Instanzrolle (16.10.2026, Lauf 98a12e31 auf Lab0: „borg status failed

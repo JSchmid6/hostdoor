@@ -109,6 +109,7 @@ import {
   hostRunManifestHash,
   hostRunPlannerContract,
   hostRunPolicy,
+  hostRunReturnPath,
   hostRunRisksNeedingApproval,
   hostRunResultText,
   hostRunSafetyRecord,
@@ -2903,7 +2904,13 @@ export async function createApp(options: AppOptions = {}) {
       let policy: PlanPolicyResult;
       if (hostRun) {
         const hostRunReview = await reviewHostRun(job.id, hostRun, proposalDir);
-        policy = hostRunPolicy(hostRun, hostRunReview);
+        // Backup bolt (Jochen 16.12.2026): on the VPS a mutating run without a
+        // young backup waits for the operator here, not as preflight_failed in
+        // the helper — only then does the job reach the approval click.
+        const returnPath = hostRun.mutates && config.instanceRole === "vps"
+          ? hostRunReturnPath(await borgStatus.measure({ force: true, waitMs: BORG_STATUS_REQUEST_WAIT_MS }))
+          : null;
+        policy = hostRunPolicy(hostRun, hostRunReview, returnPath);
         if (intentHostRunNote) policy = { ...policy, evidence: [...policy.evidence, intentHostRunNote] };
         review = hostRunSafetyRecord(hostRun, hostRunReview, policy);
       } else {

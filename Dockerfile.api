@@ -18,7 +18,7 @@ COPY packages/domain/src packages/domain/src
 COPY packages/tmux-adapter/src packages/tmux-adapter/src
 COPY apps/api/src apps/api/src
 COPY apps/agent-broker/src/prompt-limits.mjs apps/agent-broker/src/prompt-limits.d.mts apps/agent-broker/src/
-COPY deploy/helpers/cockpit-borg-retention-rules.mjs deploy/helpers/cockpit-borg-retention-rules.d.mts deploy/helpers/cockpit-state-steps.mjs deploy/helpers/cockpit-state-steps.d.mts deploy/helpers/
+COPY deploy/helpers/cockpit-borg-retention-rules.mjs deploy/helpers/cockpit-borg-retention-rules.d.mts deploy/helpers/cockpit-state-steps.mjs deploy/helpers/cockpit-state-steps.d.mts deploy/helpers/cockpit-return-path.mjs deploy/helpers/cockpit-return-path.d.mts deploy/helpers/
 
 RUN npm run build -w @wireguard-ops-cockpit/domain \
  && npm run build -w @wireguard-ops-cockpit/tmux-adapter \
@@ -40,6 +40,7 @@ COPY --from=build /workspace/apps/api/dist ./apps/api/dist
 COPY --from=build /workspace/apps/agent-broker/src/prompt-limits.mjs ./apps/agent-broker/src/prompt-limits.mjs
 COPY --from=build /workspace/deploy/helpers/cockpit-borg-retention-rules.mjs ./deploy/helpers/cockpit-borg-retention-rules.mjs
 COPY --from=build /workspace/deploy/helpers/cockpit-state-steps.mjs ./deploy/helpers/cockpit-state-steps.mjs
+COPY --from=build /workspace/deploy/helpers/cockpit-return-path.mjs ./deploy/helpers/cockpit-return-path.mjs
 
 RUN mkdir -p /data
 

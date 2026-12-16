@@ -13,6 +13,7 @@ import {
   hostRunPlannerContract,
   hostRunPolicy,
   hostRunResultText,
+  hostRunReturnPath,
   hostRunSafetyRecord,
   intentHostRunManifest,
   parseHostRunManifest,
@@ -848,5 +849,36 @@ describe("host door: code from reviewed repositories", () => {
     expect(realLines.filter((line) => line.startsWith("## Code from reviewed repositories"))).toEqual([
       "## Code from reviewed repositories n0nce (chosen and read by the Cockpit on the host; their content came in through reviewed commits)",
     ]);
+  });
+});
+
+// Jochen 16.12.2026: the return path as the API reads it from the typed
+// borg.status block — the helper's rule (cockpit-return-path.mjs), stricter on
+// an unreadable state.
+describe("hostRunReturnPath", () => {
+  const NOW = Date.parse("2026-12-16T08:00:00Z");
+  const view = (end: string | null, note: string | null = null) => ({
+    state: "fresh" as const, measuring: false, measuredAt: null, ageSeconds: null, note,
+    borg: {
+      generatedAt: null, host: null, role: "vps" as const,
+      timer: { unit: null, active: null, next: null, source: "" },
+      lastRun: { start: null, end, result: "exit-code", exitStatus: null, source: "" },
+      check: { state: "unknown" as const, rc: null, at: null, unit: null, kind: null, source: "" },
+      scheduledCheck: { state: "unknown" as const, at: null, source: "" },
+    },
+  });
+
+  it("29 h is a return path, 31 h is none (limit 30 h)", () => {
+    expect(hostRunReturnPath(view("2026-12-15T03:00:00Z"), NOW)).toMatchObject({ fresh: true });
+    const old = hostRunReturnPath(view("2026-12-15T01:00:00Z"), NOW);
+    expect(old.fresh).toBe(false);
+    expect(old.why).toContain("31 h old (limit 30 h)");
+    expect(old.why).toContain("the last borg run did not succeed (exit-code)");
+  });
+
+  it("no measurement, no end, or a measurement with a finding is not readable — never fresh", () => {
+    expect(hostRunReturnPath({ ...view(null), borg: null, state: "failed", note: "executor broker is not configured" }, NOW)).toMatchObject({ fresh: false, why: "the backup state is not readable (executor broker is not configured)" });
+    expect(hostRunReturnPath(view(null), NOW)).toMatchObject({ fresh: false, why: "no successfully finished borg backup is known (no return path)" });
+    expect(hostRunReturnPath(view("2026-12-16T06:00:00Z", "Messung mit Befund: exit 2"), NOW).fresh).toBe(false);
   });
 });
