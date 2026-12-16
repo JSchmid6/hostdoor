@@ -1,0 +1,126 @@
+# Notkopie: ein zweites, nur anfügendes borg-Repo auf der Box (Karte t_ca88f6db)
+
+**Entscheidung (Jochen, 15.12.2026):** Seit dem 14.12.2026 ist das borg-Ziel (Lab0) aus. Jedes
+Nachtbackup scheitert, die einzige aktuelle Kopie der VPS-Daten liegt auf dem VPS selbst, und die
+allgemeine Tür sperrt jeden ändernden Lauf, weil kein Rückweg (Backup ≤ 30 h) da ist. Damit sich die
+Sperre nicht selbst festhält, gibt es eine **dritte feste Ausnahme** von der 30-h-Regel:
+`emergency-copy`, die Notkopie auf eine Platte an der Box. Sie ist kein neuer Weg auf den Host:
+dieselbe Tür, dasselbe Schloss, derselbe Türsteher, derselbe Maschinen-Snapshot — nur die
+Rückweg-Prüfung lässt genau diese Grammatik durch (`doc/setup/host-run.md`, „Drei feste Ausnahmen“).
+
+## Was die Notkopie ist
+
+| | |
+|---|---|
+| Repo | `ssh://notkopie@<Box>/mnt/notkopie/vps-borg` — fest im Helfer (`NOTKOPIE_REPO`), Box über WireGuard |
+| Verschlüsselung | `repokey-blake2`, eigener Repo-Schlüssel (liegt im Repo), Passphrase aus der vorhandenen borgmatic-Konfiguration |
+| SSH | eigener Schlüssel `/etc/cockpit-notkopie/id_ed25519` (0600 root, Verzeichnis 0700), gepinnter Host-Schlüssel `/etc/cockpit-notkopie/known_hosts`, `StrictHostKeyChecking=yes`, `BatchMode=yes` |
+| Schutz auf der Box | `authorized_keys` erzwingt `borg serve --append-only --restrict-to-repository /mnt/notkopie/vps-borg` mit `restrict`: mit diesem Schlüssel erreicht niemand ein anderes Repo oder eine Shell, und nichts wird endgültig gelöscht (borg 1.x, append-only: ein delete/prune über diesen Schlüssel schreibt nur neue Transaktionen, die alten Segmente bleiben und lassen sich zurückrollen; compact räumt nichts ab) |
+| Inhalt | dieselben Quellen (config.yaml + `cockpit-sources.patterns`) und dieselben DB-Dumps (borgmatic-Hooks) wie das Nachtbackup |
+| Lab0-Repo | wird nie angesprochen; borgmatic läuft mit `--override repositories=[…nur Notkopie…]` |
+
+Der Helfer liest weder `/etc/borgmatic/config.yaml` noch einen Schlüssel; borgmatic benutzt beide
+selbst. Gemessen mit borgmatic 1.8.3 (borg als Attrappe, 16.12.2026): `rcreate` → `borg init
+--encryption repokey-blake2 --append-only <notkopie>` (ein vorhandenes Repo erkennt borgmatic und legt
+nichts an), `create` → `borg create … <notkopie>::{hostname}-{now} <Quellen>`, `check --only repository`
+→ `borg check --repository-only <notkopie>`, `extract --archive latest` → `borg extract
+<notkopie>::<jüngstes>`; `BORG_RSH` ist in jedem Aufruf der eigene `ssh_command`.
+
+## Die Verben (`cockpit-borg-action notkopie …`)
+
+Nur aus einem Lauf der allgemeinen Tür (cgroup `cockpit-host-run-*.service`), nie über den Executor,
+und dort nur als `/usr/local/sbin/cockpit-borg-action` (Selbstschutz wie `db-access`/`sources`).
+
+| Verb | Wirkung | Art |
+|---|---|---|
+| `key` | legt den SSH-Schlüssel an, **falls er fehlt** — ein vorhandener wird nie überschrieben; gibt nur den öffentlichen Teil und die fertige `authorized_keys`-Zeile aus | ändernd |
+| `trust <typ> <base64>` | pinnt den Host-Schlüssel der Box (`ssh-ed25519` oder `ecdsa-sha2-nistp256`, Typ, Länge und Wire-Format geprüft); derselbe Schlüssel noch einmal: nichts zu tun; ein **abweichender** wird abgelehnt (rc 1, kein stilles Umschreiben — ein neuer Host-Schlüssel der Box ist ein Befund für Jochen) | ändernd |
+| `init` | `borgmatic rcreate --encryption repokey-blake2 --append-only` nur gegen das Notkopie-Ziel, unter `/run/lock/cockpit-borg.lock` | ändernd (am Ziel) |
+| `create` | startet `borgmatic create --verbosity 1 --stats` als eigene, abgelöste Unit `cockpit-borg-notkopie-<stamp>-<pid>` (RuntimeMaxSec 48 h, Nice 10, IO best-effort 7); die Unit hält die Sperre, das Nachtbackup wartet (Drop-in); dieselben Abweisungen wie `check`/`repair` (Backup läuft, Wartung läuft, Sperre belegt, Frist zum nächsten Timer-Lauf < 8 h); kein zweiter Lauf | ändernd |
+| `stop` | **Rückweg:** stoppt nur die laufende Notkopie-Unit; borg-Checkpoints (alle 30 min) bleiben, ein neuer `create` setzt dort fort; gelöscht wird nichts | Rückweg |
+| `status` | Ziel, Schlüssel, Pin, Unit und Journal (geschwärzt), ohne laufende Unit `borgmatic list --last 3` | lesend |
+| `list` | `borgmatic rlist` | lesend |
+| `check` | `borgmatic check --only repository --force`; nie `--repair` (ein Befund geht an Jochen) | lesend |
+| `probe` | Wiederherstellungsprobe: `borgmatic extract --archive latest --path etc/borgmatic/cockpit-sources.patterns` in ein Wegwerf-Verzeichnis, sha256 gegen die Live-Datei | lesend |
+
+Es gibt **kein** prune, compact, delete, rdelete, recreate, `key change`, `break-lock`, `--repair`:
+`notkopie_borgmatic` nimmt nur `rcreate|create|rlist|list|check|extract` und weist `--repair`,
+`--override`, `-c` ab. Backups löschen bleibt bei Jochen (Grundsatz 4).
+
+## Die Ausnahme `emergency-copy` (`cockpit-host-run`)
+
+Ohne Rückweg startet ein ändernder Lauf nur, wenn **jede** Zeile in dieser Grammatik steht (ganze
+Zeile, exakter Vergleich, keine Shell-Zeichen):
+
+| Schritte | Prüfungen | Rückweg |
+|---|---|---|
+| `… notkopie key\|init\|create`, `… notkopie trust <ssh-ed25519\|ecdsa-sha2-nistp256> <base64>` (wenigstens eins davon), dazu `… notkopie status\|list\|check\|probe`, `… status` | `… notkopie status\|list\|check\|probe`, `… status` | `… notkopie stop` |
+
+`…` = `/usr/local/sbin/cockpit-borg-action`. Der Host-Schlüssel in `trust` muss dieselbe Prüfung
+bestehen wie im Helfer (Typ, Länge, Wire-Präfix, kanonisches base64). Kein Neustart, kein anderes
+Verb, keine Mischung mit den anderen Ausnahmen. Der Maschinen-Snapshot bleibt Pflicht.
+
+Beispiel-Manifest (Erstlauf):
+
+```json
+{"version":"cockpit-host-run/v1","name":"notkopie erstlauf","purpose":"…","mutates":true,
+ "steps":[{"name":"schlüssel","run":"/usr/local/sbin/cockpit-borg-action notkopie key","timeoutSeconds":120},
+          {"name":"host pinnen","run":"/usr/local/sbin/cockpit-borg-action notkopie trust ssh-ed25519 AAAA…","timeoutSeconds":60},
+          {"name":"repo","run":"/usr/local/sbin/cockpit-borg-action notkopie init","timeoutSeconds":600},
+          {"name":"sichern","run":"/usr/local/sbin/cockpit-borg-action notkopie create","timeoutSeconds":600}],
+ "checks":[{"name":"läuft","run":"/usr/local/sbin/cockpit-borg-action notkopie status","timeoutSeconds":600}],
+ "rollback":["/usr/local/sbin/cockpit-borg-action notkopie stop"],"risk":["contained"]}
+```
+
+Reihenfolge in der Praxis: (1) Lauf mit `key` → öffentliche Zeile; (2) Box vorbereiten (unten), Host-
+Schlüssel der Box ablesen (`/etc/ssh/ssh_host_ed25519_key.pub` über die Tür der Box); (3) Lauf mit
+`trust` und `init`; (4) Lauf mit `create`; Fortschritt `status`, danach `check` und `probe`.
+
+## Box-Seite (über die Tür der Box, kein eigener Helfer)
+
+Ein gewöhnlicher Lauf der allgemeinen Tür der Box (Rolle `box`: Host-Snapshot und Gast-Snapshots
+bleiben). Kein neuer Box-Helfer — die Schritte sind einmalig und gewöhnliche Verwaltung:
+
+1. **Platte erkennen:** `cockpit-disk-action smart sdX` (Modell, Seriennummer, Kapazität über `-i`,
+   Gesundheit) — nur so ist sicher, welche Platte die USB-Platte ist; `lsblk -o NAME,SIZE,MODEL,SERIAL,TRAN`.
+2. **borg installieren:** `apt-get install -y borgbackup` (dieselbe Hauptversion wie der VPS, 1.2.x).
+3. **Dateisystem und Mount:** ext4 auf der leeren Platte (nur nach Prüfung, dass sie leer ist), Mount
+   `/mnt/notkopie` per UUID in `/etc/fstab` mit `nofail` (die Box startet auch ohne Platte),
+   `mount /mnt/notkopie`.
+4. **Nutzer:** `useradd --system --create-home --shell /bin/sh notkopie`, `/mnt/notkopie` gehört
+   `notkopie:notkopie` (0700).
+5. **authorized_keys** (`~notkopie/.ssh/authorized_keys`, 0600, Verzeichnis 0700) mit genau der Zeile,
+   die `notkopie key` ausgibt:
+   `command="borg serve --append-only --restrict-to-repository /mnt/notkopie/vps-borg",restrict ssh-ed25519 AAAA… cockpit-notkopie`
+6. sshd der Box lässt den Nutzer zu (Passwort-Anmeldung bleibt aus); vom VPS ist Port 22 der Box über
+   WireGuard erreichbar.
+
+Rückweg auf der Box: Zeile aus `authorized_keys` entfernen, `umount /mnt/notkopie`, fstab-Zeile
+entfernen — die Daten auf der Platte bleiben (löschen nur Jochen).
+
+## Grenzen (ehrlich)
+
+* **Append-only schützt vor endgültigem Löschen über diesen Schlüssel, nicht vor root auf der Box.** Wer root
+  auf der Box ist, kann die Platte formatieren. Das Repo ist verschlüsselt; der Repo-Schlüssel liegt
+  im Repo, die Passphrase nur auf dem VPS.
+* **Append-only heisst auch: nichts wird je aufgeräumt.** Die Platte füllt sich mit jedem `create`.
+  Aufräumen (prune/compact) braucht einen Schlüssel ohne `--append-only` und Jochens Freigabe — das
+  liegt bewusst ausserhalb dieses Helfers.
+* **Ein Lauf ist kein Rückweg im Sinn der 30-h-Regel.** Die Tür prüft weiter nur das Nachtbackup
+  (`borgmatic.service`); die Notkopie hebt die Sperre nicht auf, sie macht nur einen Lauf möglich, der
+  eine zweite Kopie schafft.
+* Der Erstlauf (rund 600 GB über WireGuard) dauert viele Stunden. Während er läuft, wartet das
+  Nachtbackup an der Sperre (es scheitert ohnehin, solange Lab0 aus ist); `stop` beendet ihn.
+* borgmatic-Hooks der Konfiguration (z. B. Meldungen nach dem Lauf) laufen auch bei der Notkopie —
+  die Konfiguration liest der Helfer nicht, er kann sie nicht ausnehmen.
+* Ist Lab0 wieder da, bleibt die Notkopie eine zweite Kopie; ob sie weiterläuft (eigener Timer) oder
+  stillgelegt wird, entscheidet Jochen.
+
+## Prüfung
+
+`test/cockpit-borg-action.test.sh` (Abschnitte „notkopie“): Grammatik und Herkunft, `key` überschreibt
+nie und gibt den privaten Teil nie aus, `trust` pinnt einmal und lehnt Abweichungen ab, jeder
+borgmatic-Aufruf nur mit beiden `--override` gegen das Notkopie-Ziel, nie prune/compact/delete/
+`--repair`, nie das Lab0-Repo, `create` als eigene Unit unter der Sperre, `stop`, `check`, `probe`.
+`apps/api/test/host-run-helper.test.ts`: die Ausnahme `emergency-copy` (positiv und 23 Formen nah
+daran, die keine sind).

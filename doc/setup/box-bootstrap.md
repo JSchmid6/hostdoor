@@ -17,8 +17,10 @@ eigenes Cockpit mit der allgemeinen Tür (`doc/setup/host-run.md`), kein SSH.
 3. **stage2** (`deploy/box/box-stage2.sh.in`, ausgefüllt und signiert): legt den Planner-Schlüssel ab,
    holt `deploy/lab0/homeserver-cockpit-deploy.sh` am gepinnten Merge-Commit, prüft dessen sha256 gegen
    den Wert in der signierten Datei und führt es mit `COCKPIT_ROLE=box` aus.
-4. **Deploy mit Rolle box** (dasselbe Skript wie Lab0, Rolle als Parameter): kein IMSM-Disk-Helfer,
-   kein borg-Aufräumdienst; `instance-role.env` aus `deploy/box/`; Web per TLS auf `10.0.0.6:8180` mit
+4. **Deploy mit Rolle box** (dasselbe Skript wie Lab0, Rolle als Parameter): der Disk-Helfer
+   `cockpit-disk-action` für SMART (`smart`/`smarttest <sdX>`, seit 16.12.2026 — die Box hat kein
+   `/dev/md127`, `status`/`remove`/`add` finden dort keinen Container), kein borg-Aufräumdienst;
+   `instance-role.env` aus `deploy/box/`; Web per TLS auf `10.0.0.6:8180` mit
    einer Kopie des box-Zertifikats unter `/etc/nginx/ssl/` (nginx startet unabhängig von pmxcfs);
    danach James' Bearer (unten). Spätere Stände kommen per `self.update` — das installierte Skript liest
    die Rolle aus der installierten `instance-role.env`; ein Rollenwechsel per Deploy wird verweigert.

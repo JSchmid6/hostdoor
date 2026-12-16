@@ -650,7 +650,8 @@ dessen Streuung und die Laufzeit (Start 00:07–02:26, Dauer bis ~1 h). Fällt e
 sperrt die Tür also spätestens am Morgen danach, nicht erst Tage später; ein einmaliger
 Fehlschlag kurz nach einem guten Lauf (ein Zusatzlauf) sperrt nicht.
 
-**Zwei feste Ausnahmen ohne Rückweg** (`netException` in `cockpit-host-run`). Erkannt wird nur,
+**Drei feste Ausnahmen ohne Rückweg** (`netException` in `cockpit-host-run`; die dritte, die
+Notkopie, seit 15.12.2026, `doc/setup/notkopie.md`). Erkannt wird nur,
 was **vollständig** in der Grammatik steht: jede Zeile jedes Schritts, jeder Prüfung und jedes
 Rückwegs (ein Rückweg-Eintrag darf Formen mit ` && ` reihen) ist genau eine der Formen — ganze
 Zeile, keine Shell-Zeichen, keine Variablen, kein Neustart. Ein einziger fremder Befehl, und der
@@ -661,6 +662,7 @@ gelten unverändert; das Protokoll nennt `net exception <art>`, der Laufzustand 
 |---|---|---|---|
 | `emergency-shutdown` (Notfall-Abschalten) | `a2dissite [-q] <site>`, `systemctl stop <unit>`, `systemctl reload apache2`, `apache2ctl configtest\|-t\|-S` | `[! ] systemctl is-active --quiet <unit>`, `test [! ]-e /etc/apache2/sites-enabled/<site>.conf`, `apache2ctl …` | `a2ensite [-q] <site>`, `systemctl start <unit>`, `systemctl reload apache2` — zu **jedem** abgeschalteten Site/Dienst der passende |
 | `backup-repair` (Reparatur des Backups) | `/usr/local/sbin/cockpit-borg-action db-access ensure` oder `… db-access adopt` (Pflicht, eins davon), `… db-access status\|check`, `… status`, `systemctl start borgmatic.service` | `… db-access status\|check`, `… status`, `! systemctl is-failed --quiet borgmatic.service`, `systemctl is-active --quiet borgmatic.timer` | `… db-access restore` |
+| `emergency-copy` (Notkopie auf die Box) | `/usr/local/sbin/cockpit-borg-action notkopie key\|init\|create` oder `… notkopie trust <ssh-ed25519\|ecdsa-sha2-nistp256> <base64>` (Pflicht, wenigstens eins; der Host-Schlüssel muss Typ, Länge und Wire-Format bestehen), `… notkopie status\|list\|check\|probe`, `… status` | `… notkopie status\|list\|check\|probe`, `… status` | `… notkopie stop` |
 
 Gestoppt werden darf nur, was auf der **Positivliste** steht (Zweitprüfung B3, 28.10.2026):
 Dienste, die eine einzelne Anwendung tragen — `php<Version>-fpm` (WordPress, Nextcloud), `coolwsd`
@@ -675,7 +677,9 @@ gewöhnlicher Lauf mit Rückweg — das typisierte Abschalten ist `a2dissite`. V
 lesen: liegt ein abgeschalteter Name danach auf einem anderen vHost (etwa `000-default` mit
 demselben DocumentRoot), ist das Abschalten unwirksam — das beurteilt der Türsteher.
 `db-access` (Grammatik und Grenzen: `doc/setup/borg-maintenance.md`, „DB-Zugang des Backups“)
-läuft nur in einem Lauf dieser Tür, nie über den Executor.
+läuft nur in einem Lauf dieser Tür, nie über den Executor. Ebenso `notkopie` (Grammatik, Box-Seite
+und Grenzen: `doc/setup/notkopie.md`): ein zweites, nur anfügendes borg-Repo auf der Box mit eigenem
+SSH- und Repo-Schlüssel; der Helfer kennt dort kein prune/compact/delete und spricht das Lab0-Repo nie an.
 
 **lab0**: Lab0 ist das borg-**Ziel**, kein borg-Client, und hat keinen Hoster — borg-Frische und
 Maschinen-Snapshot passen dort nicht (Lauf 98a12e31 vom 16.10.2026 scheiterte genau daran:
