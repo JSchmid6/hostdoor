@@ -859,6 +859,10 @@ install -m 644 -o root -g root "$COCKPIT_DIR/deploy/helpers/cockpit-borg-retenti
 # importiert (fehlte bis 16.10.2026 → ERR_MODULE_NOT_FOUND im Root-Helfer).
 install -m 644 -o root -g root "$COCKPIT_DIR/deploy/helpers/cockpit-state-steps.mjs" \
   /usr/local/lib/wireguard-ops-cockpit/cockpit-state-steps.mjs
+# Rückweg-Regel (Backup ≤ 30 h, die zwei festen Ausnahmen), die der Helfer importiert;
+# auf Lab0/box ohne borg-Prüfung, aber ohne sie lädt der Helfer nicht.
+install -m 644 -o root -g root "$COCKPIT_DIR/deploy/helpers/cockpit-return-path.mjs" \
+  /usr/local/lib/wireguard-ops-cockpit/cockpit-return-path.mjs
 install -m 644 "$COCKPIT_DIR/deploy/systemd/wireguard-ops-cockpit-host-run-resume.service" \
   /etc/systemd/system/wireguard-ops-cockpit-host-run-resume.service
 # Netz der Tür auf Lab0 (doc/setup/host-run.md, „Netz je Instanzrolle“, 16.10.2026):
@@ -1213,6 +1217,7 @@ Rückbau (nur bei Bedarf, als root):
   #   systemctl disable wireguard-ops-cockpit-host-run-resume.service
   #   rm -f /usr/local/lib/wireguard-ops-cockpit/cockpit-host-run.mjs \
   #         /usr/local/lib/wireguard-ops-cockpit/cockpit-state-steps.mjs \
+  #         /usr/local/lib/wireguard-ops-cockpit/cockpit-return-path.mjs \
   #         /usr/local/lib/wireguard-ops-cockpit/cockpit-host-snapshot /etc/wireguard-ops-cockpit/instance-role.env \
   #         /etc/systemd/system/wireguard-ops-cockpit-host-run-resume.service
   #   rm -rf /var/lib/wireguard-ops-cockpit-host-snapshots   # Host-Snapshots der Tür (Rückweg, nur nach Prüfung)
