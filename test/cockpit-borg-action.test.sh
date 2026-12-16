@@ -1997,8 +1997,8 @@ cp -a "$WORK/status-orig" "$FIXTURE_STATUS"; rm -f "$STUBS/du"
 # Notkopie (Karte t_ca88f6db): zweites, nur anfügendes Repo auf der Box.
 # Geprüft: Grammatik und Herkunft (nur aus einem Lauf der Tür), key überschreibt
 # nie und zeigt nie den privaten Teil, trust pinnt einmal und lehnt jede
-# Abweichung ab, jeder borgmatic-Aufruf geht NUR gegen das Notkopie-Ziel (beide
-# --override, nie prune/compact/delete/--repair, nie das Lab0-Repo), create als
+# Abweichung ab, jeder borgmatic-Aufruf geht NUR gegen das Notkopie-Ziel (alle drei
+# --override, after_backup geleert, nie prune/compact/delete/--repair, nie das Lab0-Repo), create als
 # eigene Unit unter der Sperre, stop als Rückweg, check/list/probe lesend.
 # ---------------------------------------------------------------------------
 NK_DIR="$WORK/notkopie-keys"
@@ -2006,6 +2006,9 @@ NK_ROOT="$WORK/nk-root"
 NK_LOG="$WORK/nk-borgmatic.log"
 NK_REPO_OVERRIDE='--override|repositories=[{"path": "ssh://notkopie@10.0.0.6/mnt/notkopie/vps-borg", "label": "notkopie"}]'
 NK_SSH_OVERRIDE="--override|ssh_command=ssh -i $NK_DIR/id_ed25519 -o IdentitiesOnly=yes -o UserKnownHostsFile=$NK_DIR/known_hosts -o StrictHostKeyChecking=yes -o BatchMode=yes"
+# after_backup schreibt auf dem VPS den Mailarchiv-Marker .last-backup; den darf nur
+# das Nachtbackup setzen, die Notkopie leert den Hook (before_backup läuft weiter).
+NK_HOOK_OVERRIDE='--override|after_backup=[]'
 # Öffentliche Schlüssel im echten SSH-Wire-Format (ssh-keygen, nur Prüfdaten).
 NK_CLIENT_PUB="AAAAC3NzaC1lZDI1NTE5AAAAIEyCzS3J5ofHpjqNDWoVHf0i5b02ZSGpM1qVtzhPKV//"
 NK_HOST_ED="AAAAC3NzaC1lZDI1NTE5AAAAIN6ozvbdb2yydn++xCqkJerYAJ4ncwWMngu2TK6pioSV"
@@ -2235,6 +2238,8 @@ NK_TOTAL="$(wc -l < "$NK_LOG")"
 [ "$NK_TOTAL" -gt 5 ] && ok "Notkopie-Aufrufe protokolliert ($NK_TOTAL)" || bad "zu wenige Notkopie-Aufrufe ($NK_TOTAL)"
 [ "$(grep -cF -- "$NK_REPO_OVERRIDE" "$NK_LOG")" = "$NK_TOTAL" ] && ok "jeder Aufruf nur gegen ssh://notkopie@…/mnt/notkopie/vps-borg" || bad "Aufruf ohne Notkopie-Ziel"
 [ "$(grep -cF -- "$NK_SSH_OVERRIDE" "$NK_LOG")" = "$NK_TOTAL" ] && ok "jeder Aufruf mit eigenem Schlüssel und gepinntem Host" || bad "Aufruf ohne eigenen ssh_command"
+[ "$(grep -cF -- "$NK_HOOK_OVERRIDE" "$NK_LOG")" = "$NK_TOTAL" ] && ok "jeder Aufruf leert after_backup (kein Mailarchiv-Marker aus der Notkopie)" || bad "Aufruf ohne --override after_backup=[]: der Mailarchiv-Marker käme aus der Notkopie"
+grep -E '^create\|' "$NK_LOG" | grep -qF -- "$NK_HOOK_OVERRIDE" && ok "create leert after_backup" || bad "create ohne --override after_backup=[]"
 if grep -qE '(^|\|)(prune|compact|delete|rdelete|recreate|borg|key|break-lock)(\||$)|--repair|backup_VServer|10\.0\.0\.5' "$NK_LOG"; then
   bad "verbotene Aktion oder Lab0-Repo in einem Notkopie-Aufruf: $(grep -E 'prune|compact|delete|recreate|--repair|backup_VServer|10\.0\.0\.5' "$NK_LOG" | head -n 2)"
 else
