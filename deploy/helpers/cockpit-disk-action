@@ -1,6 +1,8 @@
 #!/bin/bash
 # cockpit-disk-action — narrow mdadm maintenance helper for the Intel/IMSM
-# container on Lab0, pinned for the cockpit-executor service account.
+# container on Lab0, pinned for the cockpit-executor service account. The box
+# (Proxmox host) installs it too, for smart/smarttest of its disks; it has no
+# /dev/md127, so status/remove/add find no container there and change nothing.
 #
 # Usage (exactly; no other arguments are accepted):
 #   cockpit-disk-action status
@@ -21,7 +23,7 @@
 #     filesystems or foreign metadata (blank or a previous IMSM member), and no
 #     rebuild/resync may be in flight (one disk at a time).
 #   * Every mutation is verified against /proc/mdstat before success is reported.
-#   * smart: read-only SMART readout (health, attributes, self-test log) of one
+#   * smart: read-only SMART readout (health, identity, attributes, self-test log) of one
 #     whole disk. It changes nothing and needs no root, exactly like status —
 #     smartctl enforces the device access it needs by itself.
 #   * smarttest: starts the drive's short self-test. No data is touched and no
@@ -366,7 +368,9 @@ smart_command() {
   if [ ! -e "$SYSBLOCK/$DEVICE" ]; then fail 66 "device /dev/$DEVICE is not present"; fi
   errfile="$(mktemp)"
   rc=0
-  out="$("$SMARTCTL" -j -H -A -l selftest "/dev/$DEVICE" 2>"$errfile")" || rc=$?
+  # -i: Identität (Modell, Seriennummer, Kapazität) — auf der Box zeigt erst sie,
+  # welche Platte die Notkopie trägt (Karte t_ca88f6db).
+  out="$("$SMARTCTL" -j -H -i -A -l selftest "/dev/$DEVICE" 2>"$errfile")" || rc=$?
   err="$(cat "$errfile")"
   rm -f "$errfile"
   out="${out//$'\n'/ }"
