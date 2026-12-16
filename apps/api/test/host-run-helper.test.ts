@@ -571,6 +571,85 @@ describe("cockpit-host-run: net exceptions without a return path", () => {
     expect(state.status).toBe("success");
     expect(state.netException).toBeNull();
   });
+
+  // (c) Notkopie (Jochen 15.12.2026, Karte t_ca88f6db): the append-only copy to
+  // the box via `cockpit-borg-action notkopie …`, way back `notkopie stop`.
+  // Host keys in real SSH wire format (ssh-keygen output, test data only).
+  const HOST_ED = "AAAAC3NzaC1lZDI1NTE5AAAAIN6ozvbdb2yydn++xCqkJerYAJ4ncwWMngu2TK6pioSV";
+  const HOST_ECDSA = "AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBEi6EfcxxOu4ysxTh+bH8YmZRxdSAHwRwZxPGKMmTdLYe6gEULszjwKlOviHTHKVRinp0J6XJkYq4ecmUYBfMo4=";
+  const copy = (partial: Partial<Manifest> = {}) => manifest({
+    name: "notkopie",
+    steps: [
+      { name: "key", run: `${BA} notkopie key`, timeoutSeconds: 120 },
+      { name: "trust", run: `${BA} notkopie trust ssh-ed25519 ${HOST_ED}`, timeoutSeconds: 60 },
+      { name: "init", run: `${BA} notkopie init`, timeoutSeconds: 600 },
+      { name: "create", run: `${BA} notkopie create\n${BA} notkopie status`, timeoutSeconds: 600 },
+    ],
+    checks: [{ name: "running or done", run: `${BA} notkopie status`, timeoutSeconds: 600 }],
+    rollback: [`${BA} notkopie stop`],
+    ...partial,
+  });
+
+  it("the emergency copy runs without a young backup — the snapshot first, then exactly its typed steps", () => {
+    run(["start"], request(copy()), noReturnPath);
+    const { state, logTail } = status();
+    expect(state.netException).toBe("emergency-copy");
+    expect(state.snapshot).toMatchObject({ kind: "machine", snapshotId: "snap-42" });
+    expect(logTail).toContain("net exception emergency-copy: emergency copy to the append-only repository on the box");
+    // In the harness the real helper is absent: the typed step itself ran (and failed with 127).
+    expect(state.steps[0].exitCode).toBe(127);
+  });
+
+  const copies: Array<[string, () => Manifest]> = [
+    ["only create, status as check", () => copy({ steps: [{ name: "create", run: `${BA} notkopie create`, timeoutSeconds: 600 }] })],
+    ["trust with an ecdsa-sha2-nistp256 host key", () => copy({ steps: [{ name: "trust", run: `${BA} notkopie trust ecdsa-sha2-nistp256 ${HOST_ECDSA}`, timeoutSeconds: 60 }] })],
+    ["the read-only verbs as checks", () => copy({ checks: ["status", "list", "check", "probe"].map((verb) => ({ name: verb, run: `${BA} notkopie ${verb}`, timeoutSeconds: 600 })) })],
+    ["the plain helper status as a check", () => copy({ checks: [{ name: "s", run: `${BA} status`, timeoutSeconds: 300 }] })],
+  ];
+  for (const [what, build] of copies) {
+    it(`the emergency copy: ${what}`, () => {
+      run(["start"], request(build()), noReturnPath);
+      const { state } = status();
+      expect(state.netException).toBe("emergency-copy");
+      expect(state.snapshot).toMatchObject({ kind: "machine", snapshotId: "snap-42" });
+    });
+  }
+
+  const notCopies: Array<[string, () => Manifest]> = [
+    ["only reading, nothing written", () => copy({ steps: [{ name: "r", run: `${BA} notkopie status\n${BA} notkopie list`, timeoutSeconds: 300 }] })],
+    ["a read-only verb as the way back", () => copy({ rollback: [`${BA} notkopie status`] })],
+    ["another way back (db-access restore)", () => copy({ rollback: [`${BA} db-access restore`] })],
+    ["stop as a step instead of the way back", () => copy({ steps: [{ name: "c", run: `${BA} notkopie create\n${BA} notkopie stop`, timeoutSeconds: 600 }] })],
+    ["a writing verb as a check", () => copy({ checks: [{ name: "c", run: `${BA} notkopie create`, timeoutSeconds: 600 }] })],
+    ["prune", () => copy({ steps: [{ name: "p", run: `${BA} notkopie prune`, timeoutSeconds: 600 }] })],
+    ["compact", () => copy({ steps: [{ name: "c", run: `${BA} notkopie create\n${BA} notkopie compact`, timeoutSeconds: 600 }] })],
+    ["delete", () => copy({ steps: [{ name: "d", run: `${BA} notkopie delete`, timeoutSeconds: 600 }] })],
+    ["the old repository's repair", () => copy({ steps: [{ name: "c", run: `${BA} notkopie create\n${BA} repair`, timeoutSeconds: 600 }] })],
+    ["an extra argument", () => copy({ steps: [{ name: "c", run: `${BA} notkopie create --repair`, timeoutSeconds: 600 }] })],
+    ["a relative helper path", () => copy({ steps: [{ name: "c", run: "cockpit-borg-action notkopie create", timeoutSeconds: 600 }] })],
+    ["a copy of the helper under another path", () => copy({ steps: [{ name: "c", run: "/tmp/cockpit-borg-action notkopie create", timeoutSeconds: 600 }] })],
+    ["shell syntax on the line", () => copy({ steps: [{ name: "c", run: `${BA} notkopie create; touch /tmp/x`, timeoutSeconds: 600 }] })],
+    ["a pipe after the verb", () => copy({ steps: [{ name: "c", run: `${BA} notkopie create | tee /tmp/x`, timeoutSeconds: 600 }] })],
+    ["a foreign command beside it", () => copy({ steps: [{ name: "c", run: `${BA} notkopie create\nsystemctl start borgmatic.service`, timeoutSeconds: 600 }] })],
+    ["borg directly", () => copy({ steps: [{ name: "c", run: `${BA} notkopie key\nborg create ssh://notkopie@box/mnt/notkopie/vps-borg::x /etc`, timeoutSeconds: 600 }] })],
+    ["trust with a foreign key type", () => copy({ steps: [{ name: "t", run: `${BA} notkopie trust ssh-rsa ${HOST_ED}`, timeoutSeconds: 60 }] })],
+    ["trust with an ecdsa blob as ed25519", () => copy({ steps: [{ name: "t", run: `${BA} notkopie trust ssh-ed25519 ${HOST_ECDSA}`, timeoutSeconds: 60 }] })],
+    ["trust with a cut key", () => copy({ steps: [{ name: "t", run: `${BA} notkopie trust ssh-ed25519 ${HOST_ED.slice(0, -4)}`, timeoutSeconds: 60 }] })],
+    // "…Mo4=" → "…Mo5=": the same bytes, but padding bits set (not canonical).
+    ["trust with a non-canonical base64 tail", () => copy({ steps: [{ name: "t", run: `${BA} notkopie trust ecdsa-sha2-nistp256 ${HOST_ECDSA.slice(0, -2)}5=`, timeoutSeconds: 60 }] })],
+    ["trust with a third argument", () => copy({ steps: [{ name: "t", run: `${BA} notkopie trust ssh-ed25519 ${HOST_ED} box`, timeoutSeconds: 60 }] })],
+    ["mixed with the backup repair", () => copy({ steps: [{ name: "c", run: `${BA} notkopie create\n${BA} db-access ensure`, timeoutSeconds: 600 }] })],
+    ["a reboot", () => copy({ steps: [{ name: "c", run: `${BA} notkopie create`, timeoutSeconds: 600 }, { name: "reboot", reboot: true }] })],
+  ];
+  for (const [what, build] of notCopies) {
+    it(`no emergency copy without a return path: ${what}`, () => {
+      run(["start"], request(build()), noReturnPath);
+      const { state } = status();
+      expect(state.status).toBe("preflight_failed");
+      expect(state.netException).toBeNull();
+      expect(existsSync(path.join(dir, "snapshot.log"))).toBe(false);
+    });
+  }
 });
 
 // Netz je Instanzrolle (16.10.2026, Lauf 98a12e31 auf Lab0: „borg status failed

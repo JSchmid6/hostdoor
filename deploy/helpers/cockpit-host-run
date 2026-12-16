@@ -30,8 +30,9 @@
 //                      späterer gescheiterter Lauf nimmt es nicht weg), dann ein
 //                      Maschinen-Snapshot beim Hoster (cockpit-vps-snapshot,
 //                      rotiert den ältesten cockpit-eigenen). Fehlt der Rückweg,
-//                      laufen nur die zwei festen Ausnahmen (netException):
-//                      Notfall-Abschalten und die Reparatur des Backups selbst —
+//                      laufen nur die drei festen Ausnahmen (netException):
+//                      Notfall-Abschalten, die Reparatur des Backups selbst und
+//                      die Notkopie (nur anfügendes Repo auf der Box) —
 //                      jeder Schritt, jede Prüfung und jeder Rückweg in einer
 //                      festen Grammatik; der Snapshot bleibt Pflicht;
 //                lab0  das borg-Ziel, kein borg-Client, ohne Hoster: ein lokaler
@@ -832,16 +833,17 @@ function borgFresh() {
 }
 
 // ── Ausnahmen vom Rückweg (Jochen 28.10.2026, Karte t_30c9ea52) ─────────────
-// Ohne jungen Rückweg dürfen genau zwei Arten Lauf trotzdem starten, damit die
+// Ohne jungen Rückweg dürfen genau drei Arten Lauf trotzdem starten, damit die
 // Sperre sich nicht selbst festhält: (a) Notfall-Abschalten — ein vHost aus
 // (a2dissite) oder ein Dienst gestoppt, jeweils mit dem passenden Rückweg;
 // (b) die Reparatur des Backups selbst (DB-Zugang des Backups über
-// cockpit-borg-action db-access, danach ein Backup-Lauf). Erkannt wird nur, was
+// cockpit-borg-action db-access, danach ein Backup-Lauf); (c) die Notkopie auf
+// die Box (cockpit-borg-action notkopie, Jochen 15.12.2026). Erkannt wird nur, was
 // VOLLSTÄNDIG in der festen Grammatik steht: jede Zeile jedes Schritts, jeder
 // Prüfung und jedes Rückwegs ist genau eine der Formen unten — ganze Zeile,
 // keine Shell-Zeichen, keine Variablen. Ein einziger fremder Befehl, und der
 // Lauf ist ein gewöhnlicher Lauf (preflight_failed ohne Rückweg). Schloss,
-// Türsteher, Risiko-Riegel und der Maschinen-Snapshot bleiben bei beiden unverändert.
+// Türsteher, Risiko-Riegel und der Maschinen-Snapshot bleiben bei allen dreien unverändert.
 const NAME_RE = /^[A-Za-z0-9][A-Za-z0-9@._-]{0,79}$/;
 const OTHER_UNIT_TYPE = /\.(?:socket|device|mount|automount|swap|target|path|timer|slice|scope)$/;
 // Was ein Notfall stoppen darf, ist eine Positivliste (Zweitprüfung B3,
@@ -892,6 +894,43 @@ function repairLine(line, where) {
   return { ok: false };
 }
 
+// (c) Notkopie (Jochen 15.12.2026, Karte t_ca88f6db): ist das borg-Ziel aus,
+// gibt es keinen jungen Rückweg — und ohne Rückweg keinen Lauf, der einen neuen
+// schafft. Die Ausnahme erlaubt genau das zweite, nur anfügende Repo auf der Box
+// über `cockpit-borg-action notkopie …`: Schritte key, trust <typ> <base64>,
+// init, create (wenigstens einer davon), dazu lesend status/list/check/probe;
+// Prüfungen nur lesend; der Rückweg ist `notkopie stop` (stoppt nur die Unit der
+// Notkopie, löscht nichts). Kein anderes Verb des Helfers, kein systemctl, keine
+// Shell. Der Helfer selbst kennt kein prune/compact/delete und nie das Lab0-Repo.
+const NOTKOPIE_READ = ["status", "list", "check", "probe"];
+const NOTKOPIE_WRITE = ["key", "init", "create"];
+// Host-Schlüssel der Box im SSH-Wire-Format: Typname und feste Länge — dieselbe
+// Prüfung wie notkopie_hostkey_ok im Helfer. Ein base64 ausserhalb davon ist
+// keine Notkopie-Zeile.
+const NOTKOPIE_HOSTKEY = {
+  "ssh-ed25519": { bytes: 51, prefix: "0000000b7373682d6564323535313900000020" },
+  "ecdsa-sha2-nistp256": { bytes: 104, prefix: "0000001365636473612d736861322d6e69737470323536000000086e697374703235360000004104" },
+};
+function notkopieHostKey(type, b64) {
+  const form = NOTKOPIE_HOSTKEY[type];
+  if (!form || !/^[A-Za-z0-9+/]{4,200}={0,2}$/.test(b64)) return false;
+  const raw = Buffer.from(b64, "base64");
+  if (raw.toString("base64") !== b64) return false;
+  return raw.length === form.bytes && raw.toString("hex").startsWith(form.prefix);
+}
+function copyLine(line, where) {
+  const notkopie = (verbs) => verbs.some((verb) => line === `${BORG_ACTION_BIN} notkopie ${verb}`);
+  if (where === "step") {
+    if (notkopie(NOTKOPIE_WRITE)) return { ok: true, copy: true };
+    const m = line.match(/^\/usr\/local\/sbin\/cockpit-borg-action notkopie trust (\S+) (\S+)$/);
+    if (m && line.startsWith(`${BORG_ACTION_BIN} `) && notkopieHostKey(m[1], m[2])) return { ok: true, copy: true };
+    if (notkopie(NOTKOPIE_READ) || line === `${BORG_ACTION_BIN} status`) return { ok: true };
+  } else if (where === "check") {
+    if (notkopie(NOTKOPIE_READ) || line === `${BORG_ACTION_BIN} status`) return { ok: true };
+  } else if (notkopie(["stop"])) return { ok: true };
+  return { ok: false };
+}
+
 // { kind, why } für einen ändernden Lauf, der ganz in einer Ausnahme-Grammatik
 // steht, sonst null. Ein Rückweg-Eintrag darf mehrere Formen mit " && " reihen
 // ("a2ensite x && systemctl reload apache2"); Schritte und Prüfungen je Zeile.
@@ -916,6 +955,10 @@ function netException(manifest) {
   const repair = all.map(([where, line]) => repairLine(line, where));
   if (repair.every((hit) => hit.ok) && repair.some((hit) => hit.ensure)) {
     return { kind: "backup-repair", why: "repair of the backup's database access (cockpit-borg-action db-access ensure|adopt), then a backup run" };
+  }
+  const copy = all.map(([where, line]) => copyLine(line, where));
+  if (copy.every((hit) => hit.ok) && copy.some((hit) => hit.copy)) {
+    return { kind: "emergency-copy", why: "emergency copy to the append-only repository on the box (cockpit-borg-action notkopie), way back: notkopie stop" };
   }
   return null;
 }
