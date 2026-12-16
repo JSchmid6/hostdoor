@@ -380,6 +380,15 @@ Grenzen:
   Prüfungen `db-access check` und `! systemctl is-failed --quiet borgmatic.service`, Rückweg
   `db-access restore`.
 
+## Notkopie (`notkopie`, 15.12.2026)
+
+Ist das borg-Ziel aus (Lab0 seit 14.12.2026), schreibt `cockpit-borg-action notkopie …` ein zweites,
+nur anfügendes Repo auf eine Platte an der Box — gleiche Quellen und DB-Hooks, eigener SSH-Schlüssel,
+eigener Repo-Schlüssel, nie prune/compact/delete, nie das Lab0-Repo. `create` läuft wie `check`/`repair`
+als eigene Unit (`cockpit-borg-notkopie-*`) unter `/run/lock/cockpit-borg.lock`; solange sie läuft,
+weist `check`/`repair` die Sperre ab und das Nachtbackup wartet. Ohne Rückweg startet so ein Lauf über
+die dritte feste Ausnahme `emergency-copy`. Alles Weitere: `doc/setup/notkopie.md`.
+
 ## Backup-Quellen ergänzen (`sources`, 02.11.2026)
 
 **Entscheidung (Jochen, 31.10.2026, Karte t_2b394537):** „Wie sollen wir ein System sicher

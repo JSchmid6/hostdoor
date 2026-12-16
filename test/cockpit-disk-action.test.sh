@@ -363,6 +363,8 @@ assert_field "smart: model_name gesetzt" "$OUT" 'isinstance(d["model_name"], str
 assert_field "smart: rohes smartctl-JSON eingebettet" "$OUT" 'd["smartctl"]["smart_status"]["passed"] is True'
 assert_log "smart fragt Health ab" "-H"
 assert_log "smart fragt Attribute ab" "-A"
+assert_log "smart fragt die Identität ab (-i: Modell, Seriennummer)" " -i "
+assert_log "smart in genau der festen Form" "-j -H -i -A -l selftest /dev/sda"
 assert_log "smart liest das Selftest-Log" "-l selftest"
 assert_log "smart nennt das Gerät" "/dev/sda"
 run_helper degraded smart sdz

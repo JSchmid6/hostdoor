@@ -15,6 +15,10 @@
 #                                  zusätzliche Backup-Quellen, ebenso nur aus einem
 #                                  Lauf der allgemeinen Tür — siehe
 #                                  "Backup-Quellen ergänzen" unten.
+#   cockpit-borg-action notkopie key|trust <typ> <base64>|init|create|stop|status|list|check|probe
+#                                  zweites, nur anfügendes Repo auf der Box (Notkopie,
+#                                  Jochen 15.12.2026, Karte t_ca88f6db), ebenso nur aus
+#                                  einem Lauf der allgemeinen Tür — siehe "Notkopie" unten.
 #
 # Jedes Verb läuft in einer EIGENEN transienten systemd-Unit, nie im Executor
 # selbst: der Executor-Dienst ist sandboxed (RestrictAddressFamilies=AF_UNIX,
@@ -192,6 +196,18 @@ cockpit-borg-action — Borg-Betrieb auf diesem Host.
            Grenze, connect/disconnect (Verweis in config.yaml) und restore
            (Quellen weg) brauchen Jochens Freigabe.
 
+  notkopie key|trust <typ> <base64>|init|create|stop|status|list|check|probe
+           Notkopie: ein zweites, nur anfügendes borg-Repo auf der Box mit
+           eigenem SSH-Schlüssel (/etc/cockpit-notkopie) und eigenem
+           Repo-Schlüssel (repokey-blake2), gleiche Quellen und DB-Hooks wie
+           das Nachtbackup. Nur aus einem Lauf der allgemeinen Tür. key: SSH-
+           Schlüssel anlegen, falls er fehlt, nur den öffentlichen ausgeben;
+           trust: Host-Schlüssel der Box pinnen (ssh-ed25519 oder
+           ecdsa-sha2-nistp256); init: Repo anlegen (--append-only); create:
+           Sicherung in eigener Unit starten; stop: nur diese Unit stoppen;
+           status/list/check/probe lesend (probe: eine Datei aus dem jüngsten
+           Archiv gegen die Live-Datei). Nie prune, compact, delete, repair.
+
 Alles andere wird abgelehnt. Der Repo-Schlüssel bleibt auf diesem Host.
 EOF
 }
@@ -218,6 +234,7 @@ unit_kind() { # cockpit-borg-check-<stamp> -> check
     "$BORG_ACTION_UNIT_PREFIX"-check-*)  printf 'check' ;;
     "$BORG_ACTION_UNIT_PREFIX"-repair-*) printf 'repair' ;;
     "$BORG_ACTION_UNIT_PREFIX"-status-*) printf 'status' ;;
+    "$BORG_ACTION_UNIT_PREFIX"-notkopie-*) printf 'notkopie' ;;
     *) printf '?' ;;
   esac
 }
@@ -1625,6 +1642,411 @@ sources_restore() {
 }
 
 # ---------------------------------------------------------------------------
+# Notkopie (notkopie, Jochen 15.12.2026, Karte t_ca88f6db)
+# ---------------------------------------------------------------------------
+# Seit 14.12.2026 ist die Kiste (Lab0, das borg-Ziel) aus, jedes Nachtbackup
+# scheitert, und die Tür sperrt jeden ändernden Lauf (kein Rückweg ≤ 30 h). Die
+# Notkopie ist ein ZWEITES Repo auf einer Platte an der Box — neu, nur
+# anfügend, mit eigenem SSH-Schlüssel und eigenem Repo-Schlüssel:
+#
+#   * Ziel fest im Helfer (wie die Kiste oben): ssh://notkopie@<Box>/mnt/notkopie/vps-borg.
+#     Auf der Box erzwingt authorized_keys `borg serve --append-only
+#     --restrict-to-repository …` (doc/setup/notkopie.md): mit diesem Schlüssel
+#     kann dort niemand löschen, auch dieser Helfer nicht.
+#   * borgmatic läuft mit der vorhandenen Konfiguration (Quellen, Musterdatei,
+#     DB-Hooks, Passphrase) und genau zwei --override: `repositories` ist NUR
+#     das Notkopie-Ziel (Label notkopie), `ssh_command` nimmt den eigenen
+#     Schlüssel und den gepinnten Host-Schlüssel. Das Lab0-Repo steht in keinem
+#     Aufruf; config.yaml und kein Schlüssel werden gelesen (borgmatic benutzt
+#     sie selbst). Gemessen mit borgmatic 1.8.3 (16.12.2026, borg als Attrappe):
+#     rcreate → `borg init --encryption repokey-blake2 --append-only <notkopie>`
+#     (ein vorhandenes Repo erkennt borgmatic per `borg info` und legt nichts
+#     an), create → `borg create … <notkopie>::{hostname}-{now} <Quellen>`,
+#     check --only repository → `borg check --repository-only <notkopie>`,
+#     extract --archive latest → `borg extract <notkopie>::<jüngstes> <pfad>`;
+#     BORG_RSH ist in jedem Aufruf der ssh_command unten.
+#   * Die Unterverben sind die ganze Fläche: key, trust, init, create (ändernd),
+#     stop (Rückweg), status, list, check, probe (lesend). Kein prune, compact,
+#     delete, rdelete, recreate, `borg key change`, kein --repair:
+#     notkopie_borgmatic nimmt nur die Aktionen unten und nie --repair.
+#   * create läuft wie check/repair als eigene, abgelöste Unit
+#     `cockpit-borg-notkopie-<stamp>-<pid>` (der Erstlauf, rund 600 GB über
+#     WireGuard, dauert viele Stunden; borg schreibt alle 30 min einen
+#     Checkpoint, ein Abbruch kostet nur den Rest) und hält die Sperre
+#     /run/lock/cockpit-borg.lock: das Nachtbackup wartet dann (Drop-in), wie
+#     bei einer Wartung. Gleiche Frist- und Sperrprüfung wie check/repair.
+#     IOSchedulingClass=best-effort mit Priorität 7 statt idle: auf dem VPS
+#     schreibt Frigate ständig, idle bekäme die Platte kaum je (die Kopie soll
+#     fertig werden), Nice=10 wie die Wartung.
+#   * Nur aus einem Lauf der allgemeinen Tür (cgroup), wie db-access und
+#     sources; der installierte Helfer nimmt immer die festen Pfade, die
+#     Prüf-Haken (COCKPIT_BORG_ACTION_NOTKOPIE_DIR, _NOTKOPIE_PROBE_ROOT)
+#     gelten nur für eine Kopie ausserhalb von /usr/local/sbin.
+readonly NOTKOPIE_DIR_FIXED="/etc/cockpit-notkopie"
+readonly NOTKOPIE_HOST="10.0.0.6"                    # WireGuard-Adresse der Box
+readonly NOTKOPIE_REPO_PATH="/mnt/notkopie/vps-borg"
+readonly NOTKOPIE_REPO="ssh://notkopie@$NOTKOPIE_HOST$NOTKOPIE_REPO_PATH"
+readonly NOTKOPIE_LABEL="notkopie"
+# Die Probe: eine kleine, feste Datei ohne Geheimnis, die in jedem Archiv steckt
+# (/etc ist ganze Quelle) — im Archiv ohne führenden Schrägstrich.
+readonly NOTKOPIE_PROBE_PATH="etc/borgmatic/cockpit-sources.patterns"
+readonly NOTKOPIE_RUN_TIMEOUT="${COCKPIT_BORG_ACTION_NOTKOPIE_RUN_TIMEOUT_SEC:-172800}" # 48 h
+NOTKOPIE_DIR=""; NOTKOPIE_PROBE_ROOT=""; NOTKOPIE_PROBE_TMP=""
+
+notkopie_paths() { # feste Pfade; die Prüf-Haken nur für eine Kopie ausserhalb von /usr/local/sbin
+  NOTKOPIE_DIR="$NOTKOPIE_DIR_FIXED"; NOTKOPIE_PROBE_ROOT=""
+  [ "$BORG_ACTION_SELF" = "$BORG_ACTION_INSTALLED" ] && return 0
+  NOTKOPIE_DIR="${COCKPIT_BORG_ACTION_NOTKOPIE_DIR:-$NOTKOPIE_DIR_FIXED}"
+  NOTKOPIE_PROBE_ROOT="${COCKPIT_BORG_ACTION_NOTKOPIE_PROBE_ROOT:-}"
+}
+
+notkopie_context() { # nur aus der cgroup eines Laufs der allgemeinen Tür
+  notkopie_paths
+  if [ "$BORG_ACTION_SELF" = "$BORG_ACTION_INSTALLED" ]; then
+    grep -qE "$HOST_RUN_CGROUP_RE" /proc/self/cgroup 2>/dev/null
+    return
+  fi
+  grep -qE "$HOST_RUN_CGROUP_RE" "${COCKPIT_BORG_ACTION_CGROUP_FILE:-/proc/self/cgroup}" 2>/dev/null
+}
+
+notkopie_ssh() {
+  printf 'ssh -i %s/id_ed25519 -o IdentitiesOnly=yes -o UserKnownHostsFile=%s/known_hosts -o StrictHostKeyChecking=yes -o BatchMode=yes' \
+    "$NOTKOPIE_DIR" "$NOTKOPIE_DIR"
+}
+
+# borgmatic NUR gegen das Notkopie-Repo. Die Aktionen sind eine Positivliste,
+# --repair gibt es nie. Die Sperr-Deskriptoren (7/8/9) erbt borgmatic nicht.
+notkopie_borgmatic() { # notkopie_borgmatic <aktion> [argumente…]
+  local action="$1" arg
+  shift
+  case "$action" in
+    rcreate|create|rlist|list|check|extract) ;;
+    *) die "notkopie: borgmatic $action ist nicht vorgesehen — nichts ausgeführt." 64 ;;
+  esac
+  for arg in "$@"; do
+    case "$arg" in --repair|--override*|-c|--config*) die "notkopie: $arg ist nicht vorgesehen — nichts ausgeführt." 64 ;; esac
+  done
+  borgmatic "$action" "$@" \
+    --override "repositories=[{\"path\": \"$NOTKOPIE_REPO\", \"label\": \"$NOTKOPIE_LABEL\"}]" \
+    --override "ssh_command=$(notkopie_ssh)" 7>&- 8>&- 9>&-
+}
+
+# Ausgaben schwärzen wie die Tür (Zuweisungen an Namen, die nach Geheimnis
+# klingen) und begrenzen.
+notkopie_clean() { # notkopie_clean <zeilen>
+  sed -E "s/((passphrase|password|passwd|secret|token|api[_-]?key)[A-Za-z0-9_]*[\"']?[[:space:]]*[=:][[:space:]]*[\"']?)[^[:space:]\"',;]+/\\1[REDACTED]/Ig" \
+    | tail -n "${1:-25}"
+}
+
+notkopie_dir_ok() { # das Schlüsselverzeichnis: kein Symlink, kein anderes Objekt
+  if [ -L "$NOTKOPIE_DIR" ] || { [ -e "$NOTKOPIE_DIR" ] && [ ! -d "$NOTKOPIE_DIR" ]; }; then
+    die "$NOTKOPIE_DIR ist kein eigenes Verzeichnis (Symlink oder anderes) — nichts verändert." 1
+  fi
+}
+
+notkopie_file_ok() { # <datei>: fehlt, oder eine eigene, gewöhnliche Datei (kein Symlink, kein Hardlink)
+  [ -e "$1" ] || [ -L "$1" ] || return 0
+  { [ ! -L "$1" ] && [ -f "$1" ] && [ "$(stat -c %h "$1")" = 1 ]; } \
+    || die "$1 ist keine eigene, gewöhnliche Datei (Symlink, Hardlink oder anderes) — nichts verändert." 1
+}
+
+notkopie_make_dir() {
+  notkopie_dir_ok
+  install -d -m 0700 -o root -g root "$NOTKOPIE_DIR" && chmod 700 "$NOTKOPIE_DIR" \
+    || die "$NOTKOPIE_DIR ist nicht anlegbar — nichts verändert." 1
+}
+
+notkopie_pinned() { grep -E '^[^#[:space:]]' "$NOTKOPIE_DIR/known_hosts" 2>/dev/null || true; }
+
+notkopie_ready() { # Grund auf stdout und rc=1, wenn Schlüssel oder gepinnter Host-Schlüssel fehlen
+  { [ -f "$NOTKOPIE_DIR/id_ed25519" ] && [ ! -L "$NOTKOPIE_DIR/id_ed25519" ]; } \
+    || { printf 'kein SSH-Schlüssel (erst: notkopie key)'; return 1; }
+  [ -n "$(notkopie_pinned)" ] \
+    || { printf 'kein gepinnter Host-Schlüssel der Box (erst: notkopie trust <typ> <base64>)'; return 1; }
+}
+
+notkopie_need() { # Vorbedingungen der Verben, die das Repo ansprechen
+  borgmatic_here || die "borgmatic (und $BORG_ACTION_CONFIG) fehlen auf diesem Host — die Notkopie gehört zum VPS." 67
+  local why
+  why="$(notkopie_ready)" || die "notkopie: $why — nichts ausgeführt." 67
+}
+
+notkopie_lock() { # die Repo-Sperre (fd 9), höchstens BORG_ACTION_LOCK_WAIT s warten; belegt → rc=3
+  have flock || die "flock fehlt — ohne die Sperre liefe die Notkopie in einen anderen borgmatic-Lauf; nichts ausgeführt." 67
+  exec 9>>"$BORG_ACTION_LOCK" || die "Sperrdatei $BORG_ACTION_LOCK ist nicht öffenbar — nichts ausgeführt." 67
+  local rc=0
+  flock -w "$BORG_ACTION_LOCK_WAIT" 9 || rc=$?
+  [ "$rc" -eq 0 ] || die "$BORG_ACTION_LOCK ist belegt (nach $BORG_ACTION_LOCK_WAIT s nicht frei) — ein Backup, eine Wartung oder die Notkopie hält sie; nach dem Lauf erneut, nichts ausgeführt." 3
+}
+
+notkopie_recorded_unit() {
+  local unit
+  unit="$(cat "$BORG_ACTION_STATE_DIR/notkopie.unit" 2>/dev/null || true)"
+  case "$unit" in "$BORG_ACTION_UNIT_PREFIX"-notkopie-*) printf '%s' "$unit" ;; esac
+}
+
+notkopie_active_unit() { # erste laufende Notkopie-Unit auf stdout, rc=1 wenn keine
+  local unit
+  have systemctl || return 1
+  while read -r unit; do
+    [ -n "$unit" ] || continue
+    if unit_busy "$unit" >/dev/null; then printf '%s' "${unit%.service}"; return 0; fi
+  done < <(
+    notkopie_recorded_unit; printf '\n'
+    systemctl list-units --all --no-legend --plain --no-pager "$BORG_ACTION_UNIT_PREFIX-notkopie-*.service" 2>/dev/null \
+      | awk 'NF { print $1 }' || true
+  )
+  return 1
+}
+
+# Host-Schlüssel der Box: Typ aus der festen Liste, base64 kanonisch, und der
+# dekodierte Schlüssel ist genau ein Schlüssel dieses Typs (SSH-Wire-Format:
+# Länge, Typname, feste Gesamtlänge). Dieselbe Prüfung macht cockpit-host-run
+# für die Ausnahme emergency-copy (notkopieHostKey).
+notkopie_hostkey_ok() { # notkopie_hostkey_ok <typ> <base64>
+  local typ="$1" b64="$2" bytes prefix hex
+  case "$typ" in
+    ssh-ed25519) bytes=51; prefix="0000000b7373682d6564323535313900000020" ;;
+    ecdsa-sha2-nistp256) bytes=104; prefix="0000001365636473612d736861322d6e69737470323536000000086e697374703235360000004104" ;;
+    *) return 1 ;;
+  esac
+  [[ "$b64" =~ ^[A-Za-z0-9+/]{4,200}={0,2}$ ]] || return 1
+  hex="$(printf '%s' "$b64" | base64 -d 2>/dev/null | od -An -v -tx1 | tr -d ' \n')" || return 1
+  [ "${#hex}" -eq $(( bytes * 2 )) ] || return 1
+  [ "${hex:0:${#prefix}}" = "$prefix" ] || return 1
+  [ "$(printf '%s' "$b64" | base64 -d 2>/dev/null | base64 -w0)" = "$b64" ]
+}
+
+notkopie_key() { # SSH-Schlüssel anlegen, falls er fehlt — nie überschreiben; nur den öffentlichen zeigen
+  have ssh-keygen || die "ssh-keygen fehlt — nichts verändert." 67
+  notkopie_make_dir
+  local key="$NOTKOPIE_DIR/id_ed25519" state="vorhanden (nicht überschrieben)" pub
+  notkopie_file_ok "$key"
+  notkopie_file_ok "$key.pub"
+  if [ ! -e "$key" ]; then
+    rm -f -- "$key.pub"
+    ssh-keygen -q -t ed25519 -N '' -C "cockpit-notkopie" -f "$key" </dev/null >/dev/null 2>&1 \
+      || { rm -f -- "$key" "$key.pub"; die "SSH-Schlüssel nicht erzeugt — nichts verändert." 1; }
+    state="neu angelegt"
+  fi
+  chown root:root "$key" && chmod 600 "$key" || die "Rechte von $key nicht auf root 0600 setzbar." 1
+  pub="$(ssh-keygen -y -f "$key" 2>/dev/null | awk 'NR == 1 { print $1, $2 }')"
+  [[ "$pub" =~ ^ssh-ed25519\ [A-Za-z0-9+/]+=*$ ]] || die "der öffentliche Schlüssel ist nicht ableitbar ($key)." 1
+  printf 'schluessel: %s (%s, 0600 root; der private Teil wird nie ausgegeben)\n' "$state" "$key"
+  printf 'oeffentlich: %s cockpit-notkopie\n' "$pub"
+  printf 'authorized_keys der Box (Nutzer notkopie): command="borg serve --append-only --restrict-to-repository %s",restrict %s cockpit-notkopie\n' \
+    "$NOTKOPIE_REPO_PATH" "$pub"
+}
+
+notkopie_trust() { # notkopie_trust <typ> <base64>: Host-Schlüssel der Box pinnen; nie umschreiben
+  local typ="$1" b64="$2" kh line existing tmp
+  notkopie_hostkey_ok "$typ" "$b64" \
+    || die "abgewiesen: kein Host-Schlüssel der Form ssh-ed25519|ecdsa-sha2-nistp256 <base64> (Typ, Länge und Wire-Format geprüft) — nichts verändert." 64
+  notkopie_make_dir
+  kh="$NOTKOPIE_DIR/known_hosts"
+  notkopie_file_ok "$kh"
+  line="$NOTKOPIE_HOST $typ $b64"
+  existing="$(notkopie_pinned)"
+  if [ -n "$existing" ]; then
+    if [ "$existing" = "$line" ]; then
+      printf 'host: %s schon gepinnt (%s) — nichts verändert.\n' "$NOTKOPIE_HOST" "$typ"
+      return 0
+    fi
+    die "$kh hat schon einen anderen Eintrag ($(printf '%s\n' "$existing" | awk '{ print $1, $2 }' | head -n 3 | tr '\n' ' ')) — kein stilles Umschreiben; nichts verändert. Ein neuer Host-Schlüssel der Box ist ein Befund für Jochen." 1
+  fi
+  tmp="$(mktemp "$kh.neu.XXXXXX")" || die "Arbeitsdatei neben $kh nicht anlegbar — nichts verändert." 1
+  { printf '%s\n' "$line" > "$tmp" && chmod 600 "$tmp" && mv -f "$tmp" "$kh"; } \
+    || { rm -f -- "$tmp"; die "known_hosts nicht geschrieben — nichts verändert." 1; }
+  printf 'host: %s gepinnt (%s)\n' "$NOTKOPIE_HOST" "$typ"
+  if have ssh-keygen; then printf 'fingerprint: %s\n' "$(ssh-keygen -l -f "$kh" 2>/dev/null | awk 'NR == 1 { print $2 }')"; fi
+}
+
+notkopie_init() { # neues Repo anlegen: repokey-blake2, append-only; ein vorhandenes bleibt, wie es ist
+  notkopie_need
+  notkopie_lock
+  local out rc=0
+  out="$(notkopie_borgmatic rcreate --encryption repokey-blake2 --append-only --verbosity 1 2>&1)" || rc=$?
+  printf '%s\n' "$out" | notkopie_clean 40
+  [ "$rc" -eq 0 ] || die "rcreate scheiterte (rc=$rc) — am Ziel nichts angelegt oder verändert; Box erreichbar, Schlüssel in authorized_keys, Host-Schlüssel gepinnt?" 1
+  if grep -qi 'already exists' <<<"$out"; then
+    printf 'repo: %s schon vorhanden — nicht neu angelegt, nichts verändert\n' "$NOTKOPIE_REPO"
+  else
+    printf 'repo: %s angelegt (repokey-blake2, append-only; Passphrase aus der borgmatic-Konfiguration, eigener Repo-Schlüssel im Repo)\n' "$NOTKOPIE_REPO"
+  fi
+}
+
+notkopie_create() { # Sicherung als eigene, abgelöste Unit starten (ohne Warten)
+  notkopie_need
+  have systemd-run || die "systemd-run fehlt auf diesem Host — die Notkopie läuft in ihrer eigenen Unit." 67
+  local unit stamp rc=0
+  if unit="$(notkopie_active_unit)"; then
+    die "die Notkopie läuft schon: Unit $unit — Fortschritt mit 'notkopie status'; kein zweiter Lauf." 3
+  fi
+  guard_no_run
+  guard_timer_headroom
+  install -d -m 0750 -o root -g root "$BORG_ACTION_STATE_DIR" \
+    || die "Zustandsverzeichnis $BORG_ACTION_STATE_DIR ist nicht anlegbar." 67
+  stamp="$(date -u +%Y%m%dT%H%M%SZ)"
+  unit="$BORG_ACTION_UNIT_PREFIX-notkopie-$stamp-$$"
+  systemd-run --quiet --collect --unit="$unit" \
+    --description="Cockpit borg notkopie (append-only copy to the box)" \
+    --property=Type=exec --property=RuntimeMaxSec="$NOTKOPIE_RUN_TIMEOUT" \
+    --property=PrivateTmp=yes \
+    --property=Nice=10 --property=IOSchedulingClass=best-effort --property=IOSchedulingPriority=7 \
+    --setenv="COCKPIT_BORG_ACTION_IN_UNIT=$unit" \
+    -- "$BORG_ACTION_SELF" --payload notkopie-create || rc=$?
+  [ "$rc" -eq 0 ] || die "die Unit $unit konnte nicht starten (systemd-run rc=$rc) — es läuft nichts, es wurde nichts verändert." 69
+  printf '%s\n' "$unit" > "$BORG_ACTION_STATE_DIR/notkopie.unit"
+  printf 'gestartet: borgmatic create --verbosity 1 --stats, nur gegen %s\n' "$NOTKOPIE_REPO"
+  printf 'Unit: %s\n' "$unit"
+  printf 'Journal: journalctl -u %s (folgen: -f)\n' "$unit"
+  printf '%s\n' "Fortschritt: 'cockpit-borg-action notkopie status'; Rückweg: 'cockpit-borg-action notkopie stop' (löscht nichts)."
+}
+
+run_notkopie_create() { # Payload — läuft IN der eigenen Unit
+  borgmatic_here || die "borgmatic (und $BORG_ACTION_CONFIG) fehlen auf diesem Host — die Notkopie gehört zum VPS." 67
+  notkopie_paths
+  local why rc=0
+  why="$(notkopie_ready)" || die "notkopie: $why" 67
+  # Die Sperre hält dieser Lauf selbst, solange borgmatic läuft (das
+  # Nachtbackup wartet über den Drop-in); systemd räumt sie mit der Unit ab.
+  if have flock; then
+    exec 8>>"$BORG_ACTION_LOCK" || die "Sperrdatei $BORG_ACTION_LOCK ist nicht öffenbar." 67
+    flock -n 8 || die "$BORG_ACTION_LOCK ist belegt — ein anderer Lauf hält sie." 3
+  fi
+  printf 'Unit %s: borgmatic create --verbosity 1 --stats (nur %s)\n' "${COCKPIT_BORG_ACTION_IN_UNIT:-?}" "$NOTKOPIE_REPO"
+  printf 'Start: %s\n' "$(now_iso)"
+  notkopie_borgmatic create --verbosity 1 --stats || rc=$?
+  printf 'Ende: %s (rc=%s)\n' "$(now_iso)" "$rc"
+  return "$rc"
+}
+
+notkopie_stop() { # Rückweg: nur die laufende Notkopie-Unit stoppen; nichts wird gelöscht
+  local unit stopped="" n=0
+  while unit="$(notkopie_active_unit)"; do
+    n=$((n + 1))
+    [ "$n" -le 5 ] || die "die Notkopie-Unit $unit lässt sich nicht stoppen." 1
+    systemctl stop "$unit.service" || die "systemctl stop $unit scheiterte." 1
+    stopped="$stopped $unit"
+  done
+  if [ -z "$stopped" ]; then
+    printf 'notkopie: läuft nicht — nichts zu stoppen.\n'
+  else
+    printf 'gestoppt:%s (borg-Checkpoints bleiben im Repo, ein neuer create setzt dort fort; gelöscht wurde nichts)\n' "$stopped"
+  fi
+}
+
+notkopie_status() { # lesend: Ziel, Schlüssel, Unit und Journal, ohne laufende Unit die jüngsten Archive
+  local unit last line last_rc="unbekannt" running="nein" rc=0 out lock_rc=0 why
+  section "Notkopie: Ziel"
+  printf 'repo: %s (Label %s, nur anfügend)\n' "$NOTKOPIE_REPO" "$NOTKOPIE_LABEL"
+  if [ -f "$NOTKOPIE_DIR/id_ed25519" ]; then
+    printf 'schluessel: vorhanden%s\n' "$(have ssh-keygen && ssh-keygen -l -f "$NOTKOPIE_DIR/id_ed25519" 2>/dev/null | awk 'NR == 1 { printf " (%s)", $2 }')"
+  else
+    printf 'schluessel: fehlt\n'
+  fi
+  if [ -n "$(notkopie_pinned)" ]; then printf 'host_gepinnt: ja\n'; else printf 'host_gepinnt: nein\n'; fi
+
+  section "Notkopie: Lauf"
+  if unit="$(notkopie_active_unit)"; then
+    running="ja"
+    printf 'laeuft: ja (Unit %s, %s)\n' "$unit" "$(unit_busy "$unit" || printf '?')"
+    journal_tail "$unit" | notkopie_clean "$BORG_ACTION_MAX_LOG_LINES"
+  else
+    printf 'laeuft: nein\n'
+    last="$(notkopie_recorded_unit)"
+    if [ -n "$last" ]; then
+      printf 'letzter Lauf: %s\n' "$last"
+      journal_tail "$last" | notkopie_clean "$BORG_ACTION_MAX_LOG_LINES"
+      line="$(maintenance_end_line "$last")"
+      case "$line" in *'(rc='*) last_rc="$(printf '%s' "$line" | sed -n 's/.*(rc=\([0-9]\{1,5\}\)).*/\1/p')"; last_rc="${last_rc:-unbekannt}" ;; esac
+    fi
+  fi
+  printf 'letzter_lauf_rc: %s\n' "$last_rc"
+
+  section "Notkopie: Archive (borgmatic list --last 3)"
+  if [ "$running" = "ja" ]; then
+    printf '%s\n' "nicht abgefragt: die laufende Notkopie hält das Repo."
+  elif ! borgmatic_here; then
+    printf '%s\n' "nicht abgefragt: borgmatic fehlt auf diesem Host."
+  elif ! why="$(notkopie_ready)"; then
+    printf 'nicht abgefragt: %s.\n' "$why"
+  else
+    if have flock && exec 7>>"$BORG_ACTION_LOCK"; then
+      flock -w "$BORG_ACTION_LOCK_WAIT" 7 || lock_rc=$?
+    else
+      lock_rc=67
+    fi
+    if [ "$lock_rc" -ne 0 ]; then
+      exec 7>&-
+      printf 'nicht abgefragt: %s belegt (rc=%s) — ein Backup oder eine Wartung hält die Sperre.\n' "$BORG_ACTION_LOCK" "$lock_rc"
+    else
+      out="$(notkopie_borgmatic list --last 3 --verbosity 0 2>&1)" || rc=2
+      flock -u 7; exec 7>&-
+      printf '%s\n' "$out" | notkopie_clean 12
+      [ "$rc" -eq 0 ] || printf '%s\n' "repo: nicht erreichbar oder nicht lesbar (borgmatic list scheiterte)"
+    fi
+  fi
+  # Ein gescheiterter letzter Lauf ist der Befund (rc=1), solange kein neuer läuft.
+  if [ "$rc" -eq 0 ] && [ "$running" = "nein" ] && [ "$last_rc" != "unbekannt" ] && [ "$last_rc" != "0" ]; then rc=1; fi
+  printf 'notkopie_laeuft: %s\n' "$running"
+  return "$rc"
+}
+
+notkopie_list() {
+  notkopie_need
+  notkopie_lock
+  local out rc=0
+  out="$(notkopie_borgmatic rlist --verbosity 0 2>&1)" || rc=$?
+  printf '%s\n' "$out" | notkopie_clean 200
+  return "$rc"
+}
+
+notkopie_check() { # Repo-Prüfung, lesend; reparieren nie
+  notkopie_need
+  notkopie_lock
+  local out rc=0
+  printf '%s\n' "borgmatic check --only repository --force (nur Notkopie-Repo, lesend, nie --repair)"
+  out="$(notkopie_borgmatic check --only repository --force --verbosity 1 2>&1)" || rc=$?
+  printf '%s\n' "$out" | notkopie_clean 40
+  if [ "$rc" -eq 0 ]; then printf 'check: ok\n'; else printf 'check: befund (rc=%s) — reparieren nur mit Jochen\n' "$rc"; fi
+  return "$rc"
+}
+
+notkopie_probe_cleanup() { [ -n "$NOTKOPIE_PROBE_TMP" ] && rm -rf -- "$NOTKOPIE_PROBE_TMP"; NOTKOPIE_PROBE_TMP=""; }
+
+notkopie_probe() { # Wiederherstellungsprobe: eine feste Datei aus dem jüngsten Archiv gegen die Live-Datei
+  notkopie_need
+  local tool live out rc=0 got want
+  for tool in sha256sum mktemp; do have "$tool" || die "$tool fehlt — keine Probe." 67; done
+  live="$NOTKOPIE_PROBE_ROOT/$NOTKOPIE_PROBE_PATH"
+  [ -f "$live" ] || die "die Live-Datei /$NOTKOPIE_PROBE_PATH fehlt — keine Probe möglich." 67
+  notkopie_lock
+  NOTKOPIE_PROBE_TMP="$(mktemp -d "${TMPDIR:-/tmp}/cockpit-notkopie-probe.XXXXXX")" || die "kein Arbeitsverzeichnis für die Probe." 1
+  trap 'notkopie_probe_cleanup' EXIT
+  out="$(notkopie_borgmatic extract --archive latest --path "$NOTKOPIE_PROBE_PATH" --destination "$NOTKOPIE_PROBE_TMP" --verbosity 0 2>&1)" || rc=$?
+  printf 'datei: /%s (aus dem jüngsten Archiv)\n' "$NOTKOPIE_PROBE_PATH"
+  if [ "$rc" -ne 0 ] || [ ! -f "$NOTKOPIE_PROBE_TMP/$NOTKOPIE_PROBE_PATH" ]; then
+    printf '%s\n' "$out" | notkopie_clean 20
+    printf 'probe: fehlgeschlagen (extract rc=%s)\n' "$rc"
+    notkopie_probe_cleanup; trap - EXIT
+    return 1
+  fi
+  got="$(sha256sum < "$NOTKOPIE_PROBE_TMP/$NOTKOPIE_PROBE_PATH" | awk '{ print $1 }')"
+  want="$(sha256sum < "$live" | awk '{ print $1 }')"
+  notkopie_probe_cleanup; trap - EXIT
+  printf 'sha256 archiv: %s\n' "$got"
+  printf 'sha256 live:   %s\n' "$want"
+  if [ "$got" = "$want" ]; then
+    printf 'probe: ok\n'
+    return 0
+  fi
+  printf 'probe: abweichend (Live-Datei zuletzt geändert %s — nach dem jüngsten Archiv geändert ist kein Befund)\n' \
+    "$(date -r "$live" --iso-8601=seconds 2>/dev/null || stat -c %y "$live")"
+  return 1
+}
+
+# ---------------------------------------------------------------------------
 # Grammatik
 # ---------------------------------------------------------------------------
 if [ "$#" -lt 1 ]; then
@@ -1694,6 +2116,21 @@ case "$1" in
       *) usage >&2; die "unbekanntes sources-Verb: ${2:-}" 64 ;;
     esac
     ;;
+  notkopie)
+    require_root
+    notkopie_context || die "notkopie läuft nur in einem Lauf der allgemeinen Tür (cockpit-host-run), nicht über den Executor." 64
+    case "${2:-}" in
+      key|init|create|stop|status|list|check|probe)
+        [ "$#" -eq 2 ] || { usage >&2; exit 64; }
+        "notkopie_$2"
+        ;;
+      trust)
+        [ "$#" -eq 4 ] || { usage >&2; exit 64; }
+        notkopie_trust "$3" "$4"
+        ;;
+      *) usage >&2; die "unbekanntes notkopie-Verb: ${2:-}" 64 ;;
+    esac
+    ;;
   --payload)
     shift
     [ "$#" -eq 1 ] || { usage >&2; exit 64; }
@@ -1702,6 +2139,7 @@ case "$1" in
     case "$1" in
       status) run_status ;;
       check|repair) run_maintenance "$1" ;;
+      notkopie-create) run_notkopie_create ;;
       *) die "unbekanntes Payload-Verb: $1" 64 ;;
     esac
     ;;

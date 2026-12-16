@@ -203,6 +203,35 @@ fake_now() { # fake_now <Epoche> — „jetzt“ für den Helfer festlegen
 cat > "$STUBS/borgmatic" <<EOF
 #!/usr/bin/env bash
 echo "borgmatic \$*" >> "$WORK/borgmatic.log"
+# Notkopie: jeder Aufruf mit --override geht in ein eigenes Protokoll (eine
+# Zeile je Aufruf, Argumente durch | getrennt) und bildet das Repo auf der Box
+# nach — rcreate legt es einmal an (danach wie borgmatic 1.8.3: "already
+# exists"), create hält auf Wunsch (nk-hold) und notiert, ob die Sperre
+# gehalten ist, extract legt die archivierte Probe-Datei unter --destination ab.
+case "\$*" in
+  *"--override repositories="*)
+    ( IFS='|'; printf '%s\n' "\$*" ) >> "$WORK/nk-borgmatic.log"
+    [ -e "$WORK/nk-fail" ] && { echo "ssh: connect to host 10.0.0.6 port 22: Connection timed out" >&2; exit 2; }
+    case "\$1" in
+      rcreate)
+        if [ -e "$WORK/nk-repo" ]; then echo "ssh://notkopie@10.0.0.6/mnt/notkopie/vps-borg: Repository already exists. Skipping creation."
+        else : > "$WORK/nk-repo"; fi ;;
+      create)
+        if flock -n "\${COCKPIT_BORG_ACTION_LOCK:-/run/lock/cockpit-borg.lock}" true 2>/dev/null; then echo frei; else echo gehalten; fi >> "$WORK/nk-lock.log"
+        : > "$WORK/nk-holding"
+        h=0; while [ -e "$WORK/nk-hold" ] && [ "\$h" -lt 1200 ]; do sleep 0.1; h=\$((h + 1)); done
+        echo "encryption_passphrase: GEHEIM-NK Archive name: vmd61162-2026-12-16T01:00:00" ;;
+      rlist|list) echo "vmd61162-2026-12-16T01:00:00  Wed, 2026-12-16 01:00:01" ;;
+      check) [ -e "$WORK/nk-check-fail" ] && { echo "Index object count mismatch" >&2; exit 1; }; echo "notkopie: repository check ok" ;;
+      extract)
+        dest=""; path=""; prev=""
+        for a in "\$@"; do case "\$prev" in --destination) dest="\$a" ;; --path) path="\$a" ;; esac; prev="\$a"; done
+        [ -e "$WORK/nk-no-extract" ] && exit 0
+        mkdir -p "\$dest/\$(dirname "\$path")" && cp "$WORK/nk-archived-probe" "\$dest/\$path"
+        printf '%s\n' "\$dest" > "$WORK/nk-extract-dest" ;;
+    esac
+    exit 0 ;;
+esac
 case "\$*" in
   *" list --last 5"*|*" info --last 1"*)
     if [ -e "$WORK/state/fail-repo" ]; then
@@ -399,17 +428,34 @@ case "\$cmd" in
     exit 0 ;;
   list-units)
     # Nur noch nicht abgeräumte (aktive) borg-Unit-*.service zeigen — genau das,
-    # was systemd mit --collect übrig lässt.
+    # was systemd mit --collect übrig lässt; nur die, auf die eines der
+    # übergebenen Muster passt (wie systemd; die Notkopie fragt ihr eigenes).
+    pats=()
+    for a in "\$@"; do case "\$a" in *.service) pats+=("\$a") ;; esac; done
     for f in "\$UNITDIR"/*.log; do
       [ -f "\$f" ] || continue
       n="\$(basename "\$f" .log)"
       case "\$n" in
-        $PREFIX-check-*|$PREFIX-repair-*) ;;
+        $PREFIX-check-*|$PREFIX-repair-*|$PREFIX-notkopie-*) ;;
         *) continue ;;
       esac
+      hit=0
+      for p in \${pats[@]+"\${pats[@]}"}; do
+        # shellcheck disable=SC2254
+        case "\$n.service" in \$p) hit=1 ;; esac
+      done
+      [ "\$hit" -eq 1 ] || continue
       [ -f "\$UNITDIR/\$n.rc" ] && continue
       printf '%s %s %s %s %s\n' "\$n.service" loaded active running "stub"
     done
+    exit 0 ;;
+  stop)
+    # Nur die Notkopie stoppt eine Unit (Rückweg notkopie stop): wie systemd —
+    # danach ist sie nicht mehr aktiv; die gehaltene Nutzlast endet.
+    printf 'stop %s\n' "\$*" >> "$WORK/systemctl-stop.log"
+    u="\${1%.service}"
+    printf '143\n' > "\$UNITDIR/\$u.rc"
+    rm -f "$WORK/nk-hold"
     exit 0 ;;
 esac
 exit 0
@@ -1946,6 +1992,263 @@ no_config_out "disconnect zitiert config.yaml nicht"
 src cgroup-run add "$SRC/srv/daten"
 assert_rc "add nach disconnect abgewiesen" 1
 cp -a "$WORK/status-orig" "$FIXTURE_STATUS"; rm -f "$STUBS/du"
+
+# ---------------------------------------------------------------------------
+# Notkopie (Karte t_ca88f6db): zweites, nur anfügendes Repo auf der Box.
+# Geprüft: Grammatik und Herkunft (nur aus einem Lauf der Tür), key überschreibt
+# nie und zeigt nie den privaten Teil, trust pinnt einmal und lehnt jede
+# Abweichung ab, jeder borgmatic-Aufruf geht NUR gegen das Notkopie-Ziel (beide
+# --override, nie prune/compact/delete/--repair, nie das Lab0-Repo), create als
+# eigene Unit unter der Sperre, stop als Rückweg, check/list/probe lesend.
+# ---------------------------------------------------------------------------
+NK_DIR="$WORK/notkopie-keys"
+NK_ROOT="$WORK/nk-root"
+NK_LOG="$WORK/nk-borgmatic.log"
+NK_REPO_OVERRIDE='--override|repositories=[{"path": "ssh://notkopie@10.0.0.6/mnt/notkopie/vps-borg", "label": "notkopie"}]'
+NK_SSH_OVERRIDE="--override|ssh_command=ssh -i $NK_DIR/id_ed25519 -o IdentitiesOnly=yes -o UserKnownHostsFile=$NK_DIR/known_hosts -o StrictHostKeyChecking=yes -o BatchMode=yes"
+# Öffentliche Schlüssel im echten SSH-Wire-Format (ssh-keygen, nur Prüfdaten).
+NK_CLIENT_PUB="AAAAC3NzaC1lZDI1NTE5AAAAIEyCzS3J5ofHpjqNDWoVHf0i5b02ZSGpM1qVtzhPKV//"
+NK_HOST_ED="AAAAC3NzaC1lZDI1NTE5AAAAIN6ozvbdb2yydn++xCqkJerYAJ4ncwWMngu2TK6pioSV"
+NK_HOST_OTHER="AAAAC3NzaC1lZDI1NTE5AAAAIJy7jgKuKHCN45lLGg7HgdF6tUwRGhTAtaMF7mvl+Ql1"
+NK_HOST_ECDSA="AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBEi6EfcxxOu4ysxTh+bH8YmZRxdSAHwRwZxPGKMmTdLYe6gEULszjwKlOviHTHKVRinp0J6XJkYq4ecmUYBfMo4="
+printf '%s\n' "0::/system.slice/cockpit-host-run-0123abcd.service" > "$WORK/nk-cgroup-run"
+printf '%s\n' "0::/system.slice/wireguard-ops-cockpit-executor.service" > "$WORK/nk-cgroup-executor"
+mkdir -p "$NK_ROOT/etc/borgmatic"
+printf '%s\n' "R /etc" "R /opt/nextcloud" > "$NK_ROOT/etc/borgmatic/cockpit-sources.patterns"
+cp "$NK_ROOT/etc/borgmatic/cockpit-sources.patterns" "$WORK/nk-archived-probe"
+# ssh-keygen-Stub: erzeugt einen Schein-Privatschlüssel mit Markierung, damit die
+# Prüfung belegt, dass er nie in einer Ausgabe landet.
+cat > "$STUBS/ssh-keygen" <<EOF
+#!/usr/bin/env bash
+printf 'ssh-keygen %s\n' "\$*" >> "$WORK/nk-keygen.log"
+f=""; mode=gen; prev=""
+for a in "\$@"; do case "\$prev" in -f) f="\$a" ;; esac; case "\$a" in -y) mode=pub ;; -l) mode=fp ;; esac; prev="\$a"; done
+case "\$mode" in
+  gen)
+    [ -e "\$f" ] && { echo "\$f already exists" >&2; exit 1; }
+    printf '%s\n' "-----BEGIN OPENSSH PRIVATE KEY-----" "PRIVAT-NK-GEHEIM" "-----END OPENSSH PRIVATE KEY-----" > "\$f"
+    printf 'ssh-ed25519 %s cockpit-notkopie\n' "$NK_CLIENT_PUB" > "\$f.pub" ;;
+  pub) grep -q PRIVAT-NK-GEHEIM "\$f" || exit 1; printf 'ssh-ed25519 %s cockpit-notkopie\n' "$NK_CLIENT_PUB" ;;
+  fp) echo "256 SHA256:stubfingerprint cockpit-notkopie (ED25519)" ;;
+esac
+EOF
+chmod 755 "$STUBS/ssh-keygen"
+: > "$WORK/borgmatic-here"
+rm -f "$WORK/borgmatic-busy" "$WORK/borgmatic-activating" "$WORK/borgmatic-deactivating" "$WORK/timer-off" "$WORK/fake-now"
+timer_json "$(timer_usec "$(( NOW + 16 * 3600 ))")"
+export COCKPIT_BORG_ACTION_CONFIG="$WORK/config.yaml"
+
+nk() { # nk <cgroup-fixture> <argumente…> — der Helfer als Lauf der Tür (oder nicht)
+  local cg="$1"; shift
+  run_helper_env COCKPIT_BORG_ACTION_CGROUP_FILE="$WORK/$cg" COCKPIT_BORG_ACTION_NOTKOPIE_DIR="$NK_DIR" \
+    COCKPIT_BORG_ACTION_NOTKOPIE_PROBE_ROOT="$NK_ROOT" COCKPIT_BORG_ACTION_LOCK_WAIT_SEC=1 -- notkopie "$@"
+}
+nk_secret_free() { # weder der private Schlüssel noch die Konfiguration in Ausgabe/Fehlerausgabe
+  if grep -qE 'PRIVAT-NK-GEHEIM|BEGIN OPENSSH PRIVATE|GEHEIM' <<<"$OUT$ERR"; then bad "$1 — Geheimnis in der Ausgabe"; else ok "$1"; fi
+}
+
+echo "== notkopie: Grammatik und Herkunft =="
+nk nk-cgroup-run; assert_rc "notkopie ohne Unterverb abgewiesen" 64
+nk nk-cgroup-run bogus; assert_rc "unbekanntes notkopie-Verb abgewiesen" 64
+for verb in prune compact delete rdelete recreate repair break-lock; do
+  nk nk-cgroup-run "$verb"; assert_rc "notkopie $verb gibt es nicht" 64
+done
+nk nk-cgroup-run key extra; assert_rc "key mit Extra-Argument abgewiesen" 64
+nk nk-cgroup-run create --repair; assert_rc "create mit Extra-Argument abgewiesen" 64
+nk nk-cgroup-run trust ssh-ed25519; assert_rc "trust ohne Schlüssel abgewiesen" 64
+nk nk-cgroup-run trust ssh-ed25519 "$NK_HOST_ED" extra; assert_rc "trust mit Extra-Argument abgewiesen" 64
+nk nk-cgroup-executor key
+assert_rc "notkopie über den Executor (nicht aus einem Lauf der Tür) abgewiesen" 64
+assert_err "Grund genannt (nur aus einem Lauf der Tür)" "nur in einem Lauf der allgemeinen Tür"
+assert_no_file "Executor-Aufruf legt kein Schlüsselverzeichnis an" "$NK_DIR"
+nk nk-cgroup-run status
+assert_rc "status ohne Schlüssel läuft (lesend)" 0
+assert_out "status nennt das feste Ziel" "repo: ssh://notkopie@10.0.0.6/mnt/notkopie/vps-borg"
+assert_out "status: Schlüssel fehlt" "schluessel: fehlt"
+assert_out "status fragt ohne Schlüssel nicht ab" "nicht abgefragt: kein SSH-Schlüssel"
+nk nk-cgroup-run init
+assert_rc "init ohne Schlüssel abgewiesen" 67
+assert_err "Grund: erst key" "erst: notkopie key"
+
+echo "== notkopie key =="
+nk nk-cgroup-run key
+assert_rc "key legt den Schlüssel an" 0
+assert_out "neu angelegt gemeldet" "schluessel: neu angelegt"
+assert_out "öffentlicher Schlüssel ausgegeben" "oeffentlich: ssh-ed25519 $NK_CLIENT_PUB cockpit-notkopie"
+assert_out "authorized_keys-Zeile: append-only, restrict, nur dieses Repo" \
+  "command=\"borg serve --append-only --restrict-to-repository /mnt/notkopie/vps-borg\",restrict ssh-ed25519 $NK_CLIENT_PUB"
+nk_secret_free "key gibt den privaten Schlüssel nie aus"
+[ "$(stat -c %a "$NK_DIR")" = 700 ] && ok "Schlüsselverzeichnis 0700" || bad "Schlüsselverzeichnis $(stat -c %a "$NK_DIR")"
+[ "$(stat -c %a "$NK_DIR/id_ed25519")" = 600 ] && ok "Schlüssel 0600" || bad "Schlüssel $(stat -c %a "$NK_DIR/id_ed25519")"
+KEY_SUM="$(sha256sum < "$NK_DIR/id_ed25519")"
+nk nk-cgroup-run key
+assert_rc "key ein zweites Mal" 0
+assert_out "vorhandener Schlüssel bleibt" "vorhanden (nicht überschrieben)"
+[ "$(sha256sum < "$NK_DIR/id_ed25519")" = "$KEY_SUM" ] && ok "key überschreibt keinen vorhandenen Schlüssel" || bad "key hat den Schlüssel verändert"
+[ "$(grep -c -- '-t ed25519' "$WORK/nk-keygen.log")" = 1 ] && ok "genau eine Schlüsselerzeugung" || bad "ssh-keygen erzeugte mehr als einmal"
+# Ein Symlink an der Stelle des Schlüssels wird nie verfolgt oder ersetzt.
+mv "$NK_DIR/id_ed25519" "$WORK/nk-key-echt"
+printf 'fremd\n' > "$WORK/nk-fremd"; ln -s "$WORK/nk-fremd" "$NK_DIR/id_ed25519"
+nk nk-cgroup-run key
+assert_rc "key mit Symlink an der Schlüsselstelle abgewiesen" 1
+[ "$(cat "$WORK/nk-fremd")" = fremd ] && ok "Symlink-Ziel unverändert" || bad "Symlink-Ziel verändert"
+rm -f "$NK_DIR/id_ed25519"; mv "$WORK/nk-key-echt" "$NK_DIR/id_ed25519"
+
+echo "== notkopie trust =="
+nk nk-cgroup-run trust ssh-rsa "$NK_HOST_ED"; assert_rc "trust: fremder Typ abgewiesen" 64
+nk nk-cgroup-run trust ssh-ed25519 "$NK_HOST_ECDSA"; assert_rc "trust: ecdsa-Blob als ed25519 abgewiesen" 64
+nk nk-cgroup-run trust ssh-ed25519 "${NK_HOST_ED%?}"; assert_rc "trust: abgeschnittenes base64 abgewiesen" 64
+nk nk-cgroup-run trust ssh-ed25519 'AAAA;rm -rf /'; assert_rc "trust: Shell-Zeichen abgewiesen" 64
+nk nk-cgroup-run trust ssh-ed25519 "$NK_HOST_ED$NK_HOST_ED"; assert_rc "trust: zu langer Schlüssel abgewiesen" 64
+assert_no_file "abgewiesene trust-Aufrufe schreiben nichts" "$NK_DIR/known_hosts"
+nk nk-cgroup-run trust ssh-ed25519 "$NK_HOST_ED"
+assert_rc "trust pinnt den Host-Schlüssel" 0
+[ "$(cat "$NK_DIR/known_hosts")" = "10.0.0.6 ssh-ed25519 $NK_HOST_ED" ] && ok "known_hosts genau eine Zeile für die Box" || bad "known_hosts: $(cat "$NK_DIR/known_hosts")"
+[ "$(stat -c %a "$NK_DIR/known_hosts")" = 600 ] && ok "known_hosts 0600" || bad "known_hosts $(stat -c %a "$NK_DIR/known_hosts")"
+nk nk-cgroup-run trust ssh-ed25519 "$NK_HOST_ED"
+assert_rc "derselbe Schlüssel noch einmal: nichts zu tun" 0
+assert_out "schon gepinnt gemeldet" "schon gepinnt"
+KH_SUM="$(sha256sum < "$NK_DIR/known_hosts")"
+nk nk-cgroup-run trust ssh-ed25519 "$NK_HOST_OTHER"
+assert_rc "trust lehnt einen abweichenden Host-Schlüssel ab" 1
+assert_err "Grund: kein stilles Umschreiben" "kein stilles Umschreiben"
+nk nk-cgroup-run trust ecdsa-sha2-nistp256 "$NK_HOST_ECDSA"
+assert_rc "trust lehnt auch einen zweiten Typ neben dem gepinnten ab" 1
+[ "$(sha256sum < "$NK_DIR/known_hosts")" = "$KH_SUM" ] && ok "known_hosts nach Abweisung unverändert" || bad "known_hosts verändert"
+# ecdsa-sha2-nistp256 ist als Typ zulässig (frisches Verzeichnis).
+run_helper_env COCKPIT_BORG_ACTION_CGROUP_FILE="$WORK/nk-cgroup-run" COCKPIT_BORG_ACTION_NOTKOPIE_DIR="$WORK/nk-ecdsa" -- \
+  notkopie trust ecdsa-sha2-nistp256 "$NK_HOST_ECDSA"
+assert_rc "trust nimmt ecdsa-sha2-nistp256" 0
+
+echo "== notkopie init =="
+rm -f "$NK_LOG"
+nk nk-cgroup-run init
+assert_rc "init legt das Repo an" 0
+assert_out "angelegt gemeldet" "angelegt (repokey-blake2, append-only"
+grep -qF 'rcreate|--encryption|repokey-blake2|--append-only' "$NK_LOG" && ok "rcreate mit repokey-blake2 und --append-only" || bad "rcreate-Argumente: $(cat "$NK_LOG")"
+nk nk-cgroup-run init
+assert_rc "init auf vorhandenem Repo" 0
+assert_out "vorhandenes Repo bleibt" "schon vorhanden — nicht neu angelegt"
+: > "$WORK/nk-fail"
+nk nk-cgroup-run init
+assert_rc "init bei unerreichbarer Box scheitert" 1
+rm -f "$WORK/nk-fail"
+exec 6>>"$WORK/borg.lock"; flock 6
+nk nk-cgroup-run init
+assert_rc "init bei belegter Sperre: rc=3" 3
+flock -u 6; exec 6>&-
+
+echo "== notkopie create / status / stop =="
+rm -f "$WORK/nk-lock.log"
+: > "$WORK/nk-hold"
+nk nk-cgroup-run create
+assert_rc "create startet die Unit" 0
+assert_out "Unit benannt" "Unit: $PREFIX-notkopie-"
+assert_out "Rückweg genannt" "notkopie stop"
+NK_UNIT="$(sed -n 's/^Unit: //p' <<<"$OUT")"
+grep -F -- "--unit=$NK_UNIT" "$WORK/systemd-run.log" | grep -qF -- '--property=Nice=10' && ok "create-Unit mit Nice=10" || bad "create-Unit ohne Nice=10"
+# B1 (t_cc8f6363): die before_backup-Hooks schreiben DB-Dumps nach /tmp/backup_dumps —
+# wie das Nachtbackup (borgmatic.service PrivateTmp=yes) nur in ein privates /tmp,
+# das mit der Unit verschwindet, nie lesbar ins Host-/tmp.
+grep -F -- "--unit=$NK_UNIT" "$WORK/systemd-run.log" | grep -qF -- '--property=PrivateTmp=yes' && ok "create-Unit mit PrivateTmp=yes (Dumps nie im Host-/tmp)" || bad "create-Unit ohne PrivateTmp=yes — DB-Dumps landen im Host-/tmp"
+grep -F -- "--unit=$NK_UNIT" "$WORK/systemd-run.log" | grep -qF -- '--payload notkopie-create' && ok "Nutzlast notkopie-create" || bad "Nutzlast fehlt"
+grep -F -- "--unit=$NK_UNIT" "$WORK/systemd-run.log" | grep -qF -- '--wait' && bad "create wartet (soll abgelöst laufen)" || ok "create läuft abgelöst (ohne --wait)"
+wait_for_file "$WORK/nk-holding" 100 && ok "borgmatic create läuft in der Unit" || bad "borgmatic create nicht gestartet"
+[ "$(cat "$WORK/nk-lock.log" 2>/dev/null)" = gehalten ] && ok "create hält die Repo-Sperre (Nachtbackup wartet)" || bad "Sperre während create: $(cat "$WORK/nk-lock.log" 2>/dev/null)"
+grep -qF 'create|--verbosity|1|--stats|--override' "$NK_LOG" && ok "create: borgmatic create --verbosity 1 --stats" || bad "create-Argumente: $(grep '^create' "$NK_LOG")"
+nk nk-cgroup-run create
+assert_rc "zweiter create während des Laufs abgewiesen" 3
+assert_err "Grund: läuft schon" "läuft schon"
+run_helper check
+assert_rc "Wartung (check) während der Notkopie abgewiesen (Sperre)" 3
+NK_CALLS="$(wc -l < "$NK_LOG")"
+nk nk-cgroup-run status
+assert_rc "status während des Laufs" 0
+assert_out "status: läuft" "laeuft: ja (Unit $NK_UNIT"
+assert_out "status fragt das Repo während des Laufs nicht ab" "nicht abgefragt: die laufende Notkopie hält das Repo."
+[ "$(wc -l < "$NK_LOG")" = "$NK_CALLS" ] && ok "kein borgmatic-Aufruf neben dem laufenden create" || bad "status rief borgmatic neben create"
+nk nk-cgroup-run stop
+assert_rc "stop (Rückweg) stoppt die Notkopie" 0
+assert_out "gestoppt gemeldet" "gestoppt: $NK_UNIT"
+assert_out "stop löscht nichts" "gelöscht wurde nichts"
+grep -qF "stop $NK_UNIT.service" "$WORK/systemctl-stop.log" && ok "systemctl stop genau dieser Unit" || bad "stop-Aufruf: $(cat "$WORK/systemctl-stop.log" 2>/dev/null)"
+# Die gestoppte Nutzlast gibt die Sperre erst mit ihrem Ende frei (wie unter systemd).
+for _ in $(seq 1 100); do grep -q '^Ende:' "$WORK/units/$NK_UNIT.log" 2>/dev/null && break; sleep 0.1; done
+sleep 0.3
+nk nk-cgroup-run stop
+assert_rc "stop ohne laufende Notkopie" 0
+assert_out "nichts zu stoppen" "läuft nicht — nichts zu stoppen"
+# Ein abgeschlossener Lauf: status zeigt Archive, Geheimnisse geschwärzt.
+nk nk-cgroup-run create
+assert_rc "create ohne Halt" 0
+NK_UNIT="$(sed -n 's/^Unit: //p' <<<"$OUT")"
+wait_for_rc_file "$NK_UNIT" && ok "Notkopie-Unit fertig" || bad "Notkopie-Unit nicht fertig"
+[ "$(cat "$WORK/units/$NK_UNIT.rc")" = 0 ] && ok "Notkopie-Lauf rc=0" || bad "Notkopie-Lauf rc=$(cat "$WORK/units/$NK_UNIT.rc")"
+nk nk-cgroup-run status
+assert_rc "status nach dem Lauf" 0
+assert_out "status: läuft nicht" "laeuft: nein"
+assert_out "letzter Lauf genannt" "letzter Lauf: $NK_UNIT"
+assert_out "letzter Lauf rc=0" "letzter_lauf_rc: 0"
+assert_out "Archiv gelistet" "vmd61162-2026-12-16T01:00:00"
+assert_out "Passphrase im Journal geschwärzt" "encryption_passphrase: [REDACTED]"
+nk_secret_free "status zeigt weder Konfiguration noch Schlüssel"
+: > "$WORK/borgmatic-busy"
+nk nk-cgroup-run create
+assert_rc "create während des Nachtbackups abgewiesen" 3
+rm -f "$WORK/borgmatic-busy"
+timer_json "$(timer_usec "$(( NOW + 2 * 3600 ))")"
+nk nk-cgroup-run create
+assert_rc "create kurz vor dem Nachtbackup abgewiesen (Frist)" 3
+timer_json "$(timer_usec "$(( NOW + 16 * 3600 ))")"
+
+echo "== notkopie list / check / probe =="
+nk nk-cgroup-run list
+assert_rc "list" 0
+assert_out "list zeigt die Archive" "vmd61162-2026-12-16T01:00:00"
+nk nk-cgroup-run check
+assert_rc "check ohne Befund" 0
+assert_out "check: ok" "check: ok"
+grep -qF 'check|--only|repository|--force|--verbosity|1|--override' "$NK_LOG" && ok "check --only repository --force" || bad "check-Argumente: $(grep '^check' "$NK_LOG")"
+: > "$WORK/nk-check-fail"
+nk nk-cgroup-run check
+assert_rc "check mit Befund: rc=1" 1
+assert_out "Befund ohne Reparatur" "reparieren nur mit Jochen"
+rm -f "$WORK/nk-check-fail"
+nk nk-cgroup-run probe
+assert_rc "probe: Datei aus dem Archiv gleich der Live-Datei" 0
+assert_out "probe: ok" "probe: ok"
+grep -qF 'extract|--archive|latest|--path|etc/borgmatic/cockpit-sources.patterns|--destination|' "$NK_LOG" && ok "probe: extract der festen Datei aus dem jüngsten Archiv" || bad "extract-Argumente: $(grep '^extract' "$NK_LOG")"
+NK_DEST="$(cat "$WORK/nk-extract-dest")"
+assert_no_file "Probe-Verzeichnis wieder weg" "$NK_DEST"
+printf 'geändert\n' >> "$NK_ROOT/etc/borgmatic/cockpit-sources.patterns"
+nk nk-cgroup-run probe
+assert_rc "probe: abweichende Datei => rc=1" 1
+assert_out "probe: abweichend gemeldet" "probe: abweichend"
+: > "$WORK/nk-no-extract"
+nk nk-cgroup-run probe
+assert_rc "probe: nichts extrahiert => rc=1" 1
+assert_out "probe: fehlgeschlagen gemeldet" "probe: fehlgeschlagen"
+rm -f "$WORK/nk-no-extract"
+
+echo "== notkopie: nur das Notkopie-Ziel, nie löschen =="
+NK_TOTAL="$(wc -l < "$NK_LOG")"
+[ "$NK_TOTAL" -gt 5 ] && ok "Notkopie-Aufrufe protokolliert ($NK_TOTAL)" || bad "zu wenige Notkopie-Aufrufe ($NK_TOTAL)"
+[ "$(grep -cF -- "$NK_REPO_OVERRIDE" "$NK_LOG")" = "$NK_TOTAL" ] && ok "jeder Aufruf nur gegen ssh://notkopie@…/mnt/notkopie/vps-borg" || bad "Aufruf ohne Notkopie-Ziel"
+[ "$(grep -cF -- "$NK_SSH_OVERRIDE" "$NK_LOG")" = "$NK_TOTAL" ] && ok "jeder Aufruf mit eigenem Schlüssel und gepinntem Host" || bad "Aufruf ohne eigenen ssh_command"
+if grep -qE '(^|\|)(prune|compact|delete|rdelete|recreate|borg|key|break-lock)(\||$)|--repair|backup_VServer|10\.0\.0\.5' "$NK_LOG"; then
+  bad "verbotene Aktion oder Lab0-Repo in einem Notkopie-Aufruf: $(grep -E 'prune|compact|delete|recreate|--repair|backup_VServer|10\.0\.0\.5' "$NK_LOG" | head -n 2)"
+else
+  ok "nie prune/compact/delete/recreate/--repair, nie das Lab0-Repo"
+fi
+awk -F'|' '{ print $1 }' "$NK_LOG" | sort -u | grep -vxE 'rcreate|create|rlist|list|check|extract' >/dev/null \
+  && bad "borgmatic-Aktion ausserhalb der Positivliste: $(awk -F'|' '{ print $1 }' "$NK_LOG" | sort -u | tr '\n' ' ')" \
+  || ok "nur die Aktionen rcreate/create/list/check/extract"
+grep -E '^-c\b|config' <(awk -F'|' '{ print $2 }' "$NK_LOG") >/dev/null && bad "eigene Konfiguration übergeben" || ok "keine eigene Konfiguration (-c) übergeben"
+if sed -n '/^notkopie_borgmatic()/,/^}/p' "$HELPER" | grep -qE '\b(prune|compact|delete|rdelete|recreate)\b'; then
+  bad "notkopie_borgmatic kennt eine löschende Aktion"
+else
+  ok "notkopie_borgmatic kennt keine löschende Aktion (Quelltext)"
+fi
 
 echo
 printf 'bestanden: %s, fehlgeschlagen: %s\n' "$PASS" "$FAIL"

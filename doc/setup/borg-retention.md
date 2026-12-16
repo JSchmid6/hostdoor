@@ -209,6 +209,10 @@ Einmalig von Hand (nicht Teil des Deploys): die Passphrase ablegen, z. B.
   freigegeben ist, entscheidet die API (Admin-Sitzung). Der Helfer verlangt dafür nur die
   Form (`--freigabe`, die richtige Anomalie-id). Wie beim borg-Repair gilt: wer die
   Executor-Zugangsdaten hat, kann die API umgehen.
+- **Nicht für die Notkopie:** Der Dienst läuft nur auf Lab0 und nur gegen das Lab0-Repo. Die
+  Notkopie auf der Box (`doc/setup/notkopie.md`, seit 15.12.2026) ist ebenfalls append-only, hat
+  aber **keinen** Aufräum-Dienst: dort wird nichts geprunt oder compacted, die Platte füllt sich
+  mit jedem Lauf. Ein Aufräumen dort braucht Jochens Freigabe und einen eigenen Weg.
 - **Freigabe-Fenster:** `freigeben` weist ab, solange der Lauf aktiv ist. Startet der Timer im
   Moment danach, kann der Lauf die Freigabe noch nicht sehen; er bleibt dann angehalten und
   schreibt den Zustand nicht um. Das ist die sichere Richtung: die Freigabe muss dann

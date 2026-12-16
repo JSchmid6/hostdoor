@@ -796,15 +796,25 @@ sed -i 's/apache2|wireguard-ops-cockpit-ttyd/nginx|wireguard-ops-cockpit-ttyd/' 
 grep -q 'nginx|wireguard-ops-cockpit-ttyd' /usr/local/sbin/cockpit-service-action \
   || die "Allowlist-Anpassung cockpit-service-action fehlgeschlagen."
 
-# Typed-Disk-Helfer (mdadm auf dem IMSM-Container /dev/md127; disk.manage) — nur Lab0
-if [ "$COCKPIT_ROLE" = "lab0" ]; then
-  [ -f "$COCKPIT_DIR/deploy/helpers/cockpit-disk-action" ] \
-    || die "deploy/helpers/cockpit-disk-action fehlt im Checkout ($REPO_COMMIT) — Skript mit REPO_COMMIT=<merge-sha> erneut ausführen."
-  install -m 755 -o root -g root "$COCKPIT_DIR/deploy/helpers/cockpit-disk-action" \
-    /usr/local/sbin/cockpit-disk-action
-  command -v mdadm >/dev/null 2>&1 \
-    || echo "HINWEIS: mdadm fehlt — cockpit-disk-action kann erst nach 'apt-get install -y mdadm' arbeiten."
-fi
+# Typed-Disk-Helfer (disk.manage): Lab0 — mdadm auf dem IMSM-Container
+# /dev/md127 und SMART; Box — SMART der Notkopie-Platte (disk.smart, Karte
+# t_ca88f6db; vorher dort „command not found“). Die Box hat kein /dev/md127:
+# status/remove/add finden dort keinen Container und ändern nichts, smart und
+# smarttest brauchen nur smartctl.
+case "$COCKPIT_ROLE" in
+  lab0|box)
+    [ -f "$COCKPIT_DIR/deploy/helpers/cockpit-disk-action" ] \
+      || die "deploy/helpers/cockpit-disk-action fehlt im Checkout ($REPO_COMMIT) — Skript mit REPO_COMMIT=<merge-sha> erneut ausführen."
+    install -m 755 -o root -g root "$COCKPIT_DIR/deploy/helpers/cockpit-disk-action" \
+      /usr/local/sbin/cockpit-disk-action
+    if [ "$COCKPIT_ROLE" = "lab0" ]; then
+      command -v mdadm >/dev/null 2>&1 \
+        || echo "HINWEIS: mdadm fehlt — cockpit-disk-action kann erst nach 'apt-get install -y mdadm' arbeiten."
+    fi
+    command -v smartctl >/dev/null 2>&1 \
+      || echo "HINWEIS: smartctl fehlt — cockpit-disk-action smart braucht 'apt-get install -y smartmontools'."
+    ;;
+esac
 
 install -m 755 -o root -g root "$COCKPIT_DIR/deploy/helpers/cockpit-capability-action" \
   /usr/local/lib/wireguard-ops-cockpit/cockpit-capability-action.mjs
@@ -1177,7 +1187,8 @@ Ergebnis:
   - Secrets: /etc/wireguard-ops-cockpit/*.env + /opt/wireguard-ops-cockpit/.env (root, 0600)
   - /etc/wireguard-ops-cockpit selbst 0710 root:wgops, forgejo-ca.crt 0640 root:wgops (setzt jeder Lauf;
     Ist-Stand davor als stat-Kopie in $SECRETS_DIR/env-dir-rechte.vorher)
-  - Disk-Helfer: /usr/local/sbin/cockpit-disk-action (status|remove|add für /dev/md127);
+  - Disk-Helfer (lab0, box): /usr/local/sbin/cockpit-disk-action (status|remove|add für /dev/md127,
+    smart|smarttest <sdX>);
     Nutzung über Cockpit-Runbook mit allowedCapabilities ["disk.manage"].
     Smoke-Test (root): /usr/local/sbin/cockpit-disk-action status
   - Selbst-Update-Baustein: /usr/local/sbin/cockpit-self-update-action <voll-sha>|status
