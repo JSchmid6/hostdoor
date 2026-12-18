@@ -47,7 +47,9 @@
 #     `null`, leerer Liste und unlesbarem Wert, inaktiver Timer ohne Frist,
 #   * Nice=10 und IOSchedulingClass=idle auf den check/repair-Units (R3) — und
 #     nicht auf der kurzen status-Abfrage,
-#   * check/repair ohne borgmatic (Kiste) => rc=67, Startfehler => rc=69.
+#   * check/repair ohne borgmatic (Kiste) => rc=67, Startfehler => rc=69,
+#   * das Ausweichziel Box (nacht, status je Ziel, ausweichprobe; Abschnitt
+#     „Ausweichziel“ am Ende, doc/setup/ausweichziel.md).
 #
 # Aufruf (braucht root wegen der Rechteprüfung des Helfers):
 #   docker --context werkstatt run --rm \
@@ -203,6 +205,28 @@ fake_now() { # fake_now <Epoche> — „jetzt“ für den Helfer festlegen
 cat > "$STUBS/borgmatic" <<EOF
 #!/usr/bin/env bash
 echo "borgmatic \$*" >> "$WORK/borgmatic.log"
+# Ausweichziel (nacht): die Lab0-Probe `--verbosity 0 rinfo` ohne Override scheitert
+# nach \$WORK/lab0-probe (timeout|ssh|repo|andere), mit lab0-probe-once nur beim
+# ersten Mal; der Lab0-Lauf endet mit dem rc aus \$WORK/nacht-create-rc.
+case "\$*" in
+  "--verbosity 0 rinfo")
+    printf 'rinfo\n' >> "$WORK/lab0-probe.log"
+    if [ -e "$WORK/lab0-probe" ]; then
+      mode="\$(cat "$WORK/lab0-probe")"
+      if [ -e "$WORK/lab0-probe-once" ]; then rm -f "$WORK/lab0-probe" "$WORK/lab0-probe-once"; fi
+      case "\$mode" in
+        timeout) exec sleep 5 ;;
+        ssh) echo "ssh: connect to host 10.0.0.5 port 22: Connection timed out" >&2; echo "Connection closed by remote host. Is borg working on the server?" >&2; exit 2 ;;
+        repo) echo "Repository /media/RAID/backup_VServer/borg does not exist." >&2; exit 2 ;;
+        andere) echo "ROH-AUSGABE-GEHEIM etwas ganz anderes" >&2; exit 1 ;;
+      esac
+    fi
+    echo "Repository ID: 0123 Location: ssh://borg@10.0.0.5/media/RAID/backup_VServer/borg ROH-AUSGABE-GEHEIM"
+    exit 0 ;;
+  "--verbosity -2 --syslog-verbosity 1 create check")
+    printf '%s\n' "\$*" >> "$WORK/lab0-create.log"
+    exit "\$(cat "$WORK/nacht-create-rc" 2>/dev/null || echo 0)" ;;
+esac
 # Notkopie: jeder Aufruf mit --override geht in ein eigenes Protokoll (eine
 # Zeile je Aufruf, Argumente durch | getrennt) und bildet das Repo auf der Box
 # nach — rcreate legt es einmal an (danach wie borgmatic 1.8.3: "already
@@ -222,6 +246,9 @@ case "\$*" in
         h=0; while [ -e "$WORK/nk-hold" ] && [ "\$h" -lt 1200 ]; do sleep 0.1; h=\$((h + 1)); done
         echo "encryption_passphrase: GEHEIM-NK Archive name: vmd61162-2026-12-16T01:00:00" ;;
       rlist|list) echo "vmd61162-2026-12-16T01:00:00  Wed, 2026-12-16 01:00:01" ;;
+      rinfo)
+        if flock -n "\${COCKPIT_BORG_ACTION_LOCK:-/run/lock/cockpit-borg.lock}" true 2>/dev/null; then echo frei; else echo gehalten; fi >> "$WORK/nk-rinfo-lock.log"
+        echo '[{"repository": {"location": "ssh://notkopie@10.0.0.6/mnt/notkopie/vps-borg"}, "cache": {"stats": {"total_size": 999, "unique_csize": 123456789, "unique_size": 222}}}]' ;;
       check) [ -e "$WORK/nk-check-fail" ] && { echo "Index object count mismatch" >&2; exit 1; }; echo "notkopie: repository check ok" ;;
       extract)
         dest=""; path=""; prev=""
@@ -349,6 +376,8 @@ case "\$cmd" in
         else state=inactive; rc=3; fi ;;
       borgmatic.timer)
         if [ -e "$WORK/timer-off" ]; then state=inactive; rc=3; else state=active; rc=0; fi ;;
+      cockpit-borg-ausweichprobe.service)
+        if [ -e "$WORK/ausweichprobe-busy" ]; then state=activating; rc=3; else state=inactive; rc=3; fi ;;
       *)
         if [ -f "\$UNITDIR/\${unit%.service}.state" ]; then
           # W1: fester Zustand einer Wartungs-Unit; rc=0 nur für active.
@@ -2254,6 +2283,286 @@ if sed -n '/^notkopie_borgmatic()/,/^}/p' "$HELPER" | grep -qE '\b(prune|compact
 else
   ok "notkopie_borgmatic kennt keine löschende Aktion (Quelltext)"
 fi
+
+# ---------------------------------------------------------------------------
+# Ausweichziel Box im Nachtbackup (Karte t_c0f49629, doc/setup/ausweichziel.md).
+# Geprüft: nacht nur aus borgmatic.service (cgroup), Probe Lab0 (2 Versuche),
+# Lab0 da → genau der bisherige Befehl, Lab0 weg → create --stats nur auf die Box
+# mit allen drei Overrides und ohne check, die festen Klassen timeout|ssh|repo|andere
+# (nie die Rohausgabe), nacht.env (Inhalt, 0640, atomar), der Rückgabecode des
+# borgmatic-Laufs; status je Ziel (rc nur nach dem Repo des letzten Erfolgs);
+# ausweichprobe (Herkunft, Überspringen, Ergebnisdatei); nie prune/compact/delete/repair.
+# ---------------------------------------------------------------------------
+printf '%s\n' "0::/system.slice/borgmatic.service" > "$WORK/cg-borgmatic"
+printf '%s\n' "0::/system.slice/cockpit-borg-ausweichprobe.service" > "$WORK/cg-ausweichprobe"
+AW_STATE="$WORK/state"
+rm -f "$AW_STATE/nacht.env" "$AW_STATE/ausweichprobe.env" "$WORK/borgmatic-busy" "$WORK/state/fail-repo" "$WORK/nk-fail" "$WORK/nk-hold"
+: > "$WORK/borgmatic.log"; : > "$NK_LOG"; : > "$WORK/lab0-probe.log"; : > "$WORK/lab0-create.log"
+timer_json "$(timer_usec "$(( NOW + 16 * 3600 ))")"
+
+nacht() { # nacht <cgroup-fixture> [argumente…] — der Helfer als ExecStart von borgmatic.service (oder nicht)
+  local cg="$1"; shift
+  run_helper_env COCKPIT_BORG_ACTION_CGROUP_FILE="$WORK/$cg" COCKPIT_BORG_ACTION_NOTKOPIE_DIR="$NK_DIR" \
+    COCKPIT_BORG_ACTION_BORGMATIC_BIN="$STUBS/borgmatic" COCKPIT_BORG_ACTION_NACHT_PROBE_GAP_SEC=0 \
+    COCKPIT_BORG_ACTION_NACHT_PROBE_TIMEOUT_SEC=2 -- nacht "$@"
+}
+aw_value() { sed -n "s/^$2=//p" "$AW_STATE/$1" 2>/dev/null | tail -n 1; }
+aw_status() { # status mit Notkopie-Schlüsseln (Box abfragbar)
+  run_helper_env COCKPIT_BORG_ACTION_NOTKOPIE_DIR="${1:-$NK_DIR}" COCKPIT_BORG_ACTION_LOCK_WAIT_SEC=1 -- status
+}
+aw_probe() { # aw_probe <cgroup-fixture>
+  run_helper_env COCKPIT_BORG_ACTION_CGROUP_FILE="$WORK/$1" COCKPIT_BORG_ACTION_NOTKOPIE_DIR="$NK_DIR" \
+    COCKPIT_BORG_ACTION_NOTKOPIE_PROBE_ROOT="$NK_ROOT" COCKPIT_BORG_ACTION_LOCK_WAIT_SEC=1 -- ausweichprobe
+}
+data() { sed -n "s/^$1=//p" <<<"$OUT" | tail -n 1; }
+# Die Live-Datei der Probe gleich dem Archiv (die notkopie-Fälle oben haben sie geändert).
+cp "$WORK/nk-archived-probe" "$NK_ROOT/etc/borgmatic/cockpit-sources.patterns"
+
+echo "== nacht: Herkunft und Grammatik =="
+nacht nk-cgroup-executor; assert_rc "nacht über den Executor abgewiesen" 64
+assert_err "Grund: nur als Nachtbackup" "nur als Nachtbackup in borgmatic.service"
+nacht nk-cgroup-run; assert_rc "nacht aus einem Lauf der allgemeinen Tür abgewiesen" 64
+nacht cg-ausweichprobe; assert_rc "nacht aus der Probe-Unit abgewiesen" 64
+nacht cg-borgmatic extra; assert_rc "nacht mit Argument abgewiesen" 64
+nacht cg-borgmatic --override; assert_rc "nacht mit --override abgewiesen" 64
+[ ! -s "$WORK/borgmatic.log" ] && ok "abgewiesene Aufrufe starten kein borgmatic" || bad "borgmatic lief: $(cat "$WORK/borgmatic.log")"
+assert_no_file "abgewiesene Aufrufe schreiben keine nacht.env" "$AW_STATE/nacht.env"
+
+echo "== nacht: Lab0 da → genau der bisherige Befehl =="
+nacht cg-borgmatic
+assert_rc "Lab0-Lauf rc=0" 0
+assert_out "Journalzeile nennt das Ziel" "cockpit-ziel: lab0"
+[ "$(cat "$WORK/lab0-probe.log")" = rinfo ] && ok "genau eine Probe (rinfo) bei erreichbarem Lab0" || bad "Proben: $(wc -l < "$WORK/lab0-probe.log")"
+grep -qx -- "borgmatic --verbosity 0 rinfo" "$WORK/borgmatic.log" && ok "Probe: borgmatic --verbosity 0 rinfo ohne Override" || bad "Probe-Aufruf: $(head -n 2 "$WORK/borgmatic.log")"
+[ "$(cat "$WORK/lab0-create.log")" = "--verbosity -2 --syslog-verbosity 1 create check" ] && ok "Lab0-Lauf: exakt --verbosity -2 --syslog-verbosity 1 create check" || bad "Lab0-Lauf: $(cat "$WORK/lab0-create.log")"
+grep -q -- "--override" "$WORK/borgmatic.log" && bad "Lab0-Zweig mit --override" || ok "Lab0-Zweig ohne --override (Hooks wie bisher)"
+[ ! -s "$NK_LOG" ] && ok "Lab0 da: die Box wird nicht angesprochen" || bad "Box angesprochen: $(cat "$NK_LOG")"
+assert_no_out "Rohausgabe der Probe nicht im Journal" "ROH-AUSGABE-GEHEIM"
+[ "$(aw_value nacht.env ziel)|$(aw_value nacht.env grund)|$(aw_value nacht.env rc)|$(aw_value nacht.env erfolg_ziel)" = "lab0|-|0|lab0" ] \
+  && ok "nacht.env: ziel=lab0, grund=-, rc=0, erfolg_ziel=lab0" || bad "nacht.env: $(tr '\n' ' ' < "$AW_STATE/nacht.env")"
+[[ "$(aw_value nacht.env start)" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T ]] && [[ "$(aw_value nacht.env ende)" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T ]] \
+  && ok "nacht.env: start und ende als ISO-Zeit" || bad "nacht.env ohne start/ende"
+[ "$(stat -c '%a %U' "$AW_STATE/nacht.env")" = "640 root" ] && ok "nacht.env root 0640" || bad "nacht.env $(stat -c '%a %U' "$AW_STATE/nacht.env")"
+ls "$AW_STATE"/nacht.env.neu.* >/dev/null 2>&1 && bad "Arbeitsdatei liegen geblieben" || ok "keine Arbeitsdatei liegen geblieben (tmp + mv)"
+LAB0_OK_END="$(aw_value nacht.env erfolg_ende)"
+
+echo "== nacht: Rückgabecode des Lab0-Laufs ist der der Unit =="
+printf '1\n' > "$WORK/nacht-create-rc"
+nacht cg-borgmatic
+assert_rc "Lab0-Lauf scheitert: rc=1 durchgereicht" 1
+[ "$(aw_value nacht.env rc)|$(aw_value nacht.env erfolg_ziel)|$(aw_value nacht.env erfolg_ende)" = "1|lab0|$LAB0_OK_END" ] \
+  && ok "nacht.env: rc=1, letzter Erfolg bleibt stehen" || bad "nacht.env: $(tr '\n' ' ' < "$AW_STATE/nacht.env")"
+rm -f "$WORK/nacht-create-rc"
+
+echo "== nacht: Lab0 weg (ssh) → Box, alle drei Overrides, kein check =="
+: > "$WORK/borgmatic.log"; : > "$NK_LOG"; : > "$WORK/lab0-probe.log"; : > "$WORK/lab0-create.log"
+printf 'ssh\n' > "$WORK/lab0-probe"
+nacht cg-borgmatic
+assert_rc "Ausweichlauf rc=0" 0
+assert_out "zwei gescheiterte Proben gemeldet" "cockpit-ziel: Probe Lab0 2/2 gescheitert (ssh)"
+assert_out "Journalzeile: Ausweichziel mit Klasse" "cockpit-ziel: box (Lab0 nicht verfügbar: ssh)"
+[ "$(wc -l < "$WORK/lab0-probe.log")" = 2 ] && ok "genau zwei Proben" || bad "Proben: $(wc -l < "$WORK/lab0-probe.log")"
+[ ! -s "$WORK/lab0-create.log" ] && ok "kein Lauf gegen Lab0 im Ausweichzweig" || bad "Lab0-Lauf im Ausweichzweig"
+[ "$(wc -l < "$NK_LOG")" = 1 ] && ok "genau ein borgmatic-Aufruf gegen die Box" || bad "Box-Aufrufe: $(cat "$NK_LOG")"
+grep -qxF -- "create|--verbosity|-2|--syslog-verbosity|1|--stats|$NK_REPO_OVERRIDE|$NK_SSH_OVERRIDE|$NK_HOOK_OVERRIDE" "$NK_LOG" \
+  && ok "Box: create --verbosity -2 --syslog-verbosity 1 --stats mit Notkopie-Repo, eigenem ssh_command, after_backup=[]" || bad "Box-Aufruf: $(cat "$NK_LOG")"
+grep -qE '(^|\|)check(\||$)' "$NK_LOG" && bad "check im Ausweichlauf" || ok "kein check im Ausweichlauf"
+grep -qE 'backup_VServer|10\.0\.0\.5' "$NK_LOG" && bad "Lab0 im Ausweichzweig" || ok "nie Lab0 im Ausweichzweig"
+assert_no_out "Rohausgabe der Probe nicht im Journal" "Connection closed by remote host"
+[ "$(aw_value nacht.env ziel)|$(aw_value nacht.env grund)|$(aw_value nacht.env rc)|$(aw_value nacht.env erfolg_ziel)" = "box|ssh|0|box" ] \
+  && ok "nacht.env: ziel=box, grund=ssh, rc=0, erfolg_ziel=box" || bad "nacht.env: $(tr '\n' ' ' < "$AW_STATE/nacht.env")"
+
+echo "== nacht: Klassen timeout|repo|andere, nie die Rohausgabe =="
+for cls in timeout repo andere; do
+  : > "$NK_LOG"; : > "$WORK/lab0-probe.log"
+  printf '%s\n' "$cls" > "$WORK/lab0-probe"
+  nacht cg-borgmatic
+  assert_rc "Klasse $cls: Ausweichlauf rc=0" 0
+  assert_out "Klasse $cls gemeldet" "cockpit-ziel: box (Lab0 nicht verfügbar: $cls)"
+  [ "$(aw_value nacht.env grund)" = "$cls" ] && ok "nacht.env grund=$cls" || bad "nacht.env grund=$(aw_value nacht.env grund)"
+  if grep -qF "ROH-AUSGABE-GEHEIM" <<<"$OUT$ERR" || grep -qF "does not exist" <<<"$OUT$ERR"; then bad "Klasse $cls: Rohausgabe im Journal"; else ok "Klasse $cls: keine Rohausgabe"; fi
+done
+
+echo "== nacht: erster Versuch scheitert, zweiter gelingt → Lab0 =="
+: > "$NK_LOG"; : > "$WORK/lab0-probe.log"; : > "$WORK/lab0-create.log"
+printf 'ssh\n' > "$WORK/lab0-probe"; : > "$WORK/lab0-probe-once"
+nacht cg-borgmatic
+assert_rc "zweiter Versuch: Lab0-Lauf rc=0" 0
+assert_out "erster Versuch gemeldet" "cockpit-ziel: Probe Lab0 1/2 gescheitert (ssh)"
+assert_out "Ziel lab0" "cockpit-ziel: lab0"
+[ "$(wc -l < "$WORK/lab0-probe.log")" = 2 ] && [ -s "$WORK/lab0-create.log" ] && [ ! -s "$NK_LOG" ] \
+  && ok "zwei Proben, dann der Lauf nach Lab0, die Box unberührt" || bad "Ablauf: Proben $(wc -l < "$WORK/lab0-probe.log"), Box $(wc -l < "$NK_LOG")"
+LAB0_OK_END="$(aw_value nacht.env erfolg_ende)"
+
+echo "== nacht: Ausweichlauf scheitert → rc durchgereicht, letzter Erfolg bleibt =="
+printf 'ssh\n' > "$WORK/lab0-probe"; : > "$WORK/nk-fail"
+nacht cg-borgmatic
+assert_rc "Box nicht erreichbar: rc=2 der Unit" 2
+[ "$(aw_value nacht.env ziel)|$(aw_value nacht.env rc)|$(aw_value nacht.env erfolg_ziel)|$(aw_value nacht.env erfolg_ende)" = "box|2|lab0|$LAB0_OK_END" ] \
+  && ok "nacht.env: Versuch box rc=2, letzter Erfolg lab0" || bad "nacht.env: $(tr '\n' ' ' < "$AW_STATE/nacht.env")"
+rm -f "$WORK/nk-fail"
+
+echo "== nacht: Box nicht eingerichtet → rc=67, kein Aufruf =="
+: > "$NK_LOG"
+run_helper_env COCKPIT_BORG_ACTION_CGROUP_FILE="$WORK/cg-borgmatic" COCKPIT_BORG_ACTION_NOTKOPIE_DIR="$WORK/aw-leer" \
+  COCKPIT_BORG_ACTION_BORGMATIC_BIN="$STUBS/borgmatic" COCKPIT_BORG_ACTION_NACHT_PROBE_GAP_SEC=0 -- nacht
+assert_rc "ohne Notkopie-Schlüssel: rc=67" 67
+assert_out "Grund genannt" "cockpit-ziel: box nicht eingerichtet"
+[ ! -s "$NK_LOG" ] && ok "ohne Schlüssel kein borgmatic gegen die Box" || bad "Box-Aufruf ohne Schlüssel"
+
+echo "== nacht: Zustand nicht schreibbar → das Backup läuft trotzdem =="
+rm -f "$WORK/lab0-probe"; : > "$WORK/lab0-create.log"
+: > "$WORK/aw-kein-verzeichnis"
+run_helper_env COCKPIT_BORG_ACTION_CGROUP_FILE="$WORK/cg-borgmatic" COCKPIT_BORG_ACTION_NOTKOPIE_DIR="$NK_DIR" \
+  COCKPIT_BORG_ACTION_STATE_DIR="$WORK/aw-kein-verzeichnis/x" COCKPIT_BORG_ACTION_BORGMATIC_BIN="$STUBS/borgmatic" -- nacht
+assert_rc "Lab0-Lauf trotz unschreibbarem Zustand rc=0" 0
+assert_out "Journalzeile: Zustand nicht schreibbar" "nicht schreibbar — das Backup läuft trotzdem"
+[ -s "$WORK/lab0-create.log" ] && ok "borgmatic lief trotzdem" || bad "borgmatic lief nicht"
+
+echo "== status: Ziel des letzten Erfolgs entscheidet über rc=2 =="
+aw_env() { # aw_env <erfolg_ziel> <erfolg_ende> [<ziel> <grund>]
+  printf '%s\n' "ziel=${3:-$1}" "grund=${4:--}" "start=$2" "ende=$2" "rc=0" "erfolg_ziel=$1" "erfolg_ende=$2" > "$AW_STATE/nacht.env"
+}
+# Journal-Fixture: jüngstes „Finished“ am 2026-09-27T02:49:36+02:00.
+aw_env box 2026-09-27T02:49:30+02:00 box ssh
+: > "$WORK/state/fail-repo"; rm -f "$WORK/nk-rinfo-lock.log"
+aw_status
+assert_rc "Ziel box, Box erreichbar, Lab0 tot: rc=0" 0
+[ "$(data last_run_target)|$(data lab0_reachable)|$(data box_reachable)" = "box|no|yes" ] && ok "DATEN: last_run_target=box, lab0 no, box yes" || bad "DATEN: $(data last_run_target)|$(data lab0_reachable)|$(data box_reachable)"
+[ "$(data box_repo_bytes)|$(data box_quota_bytes)" = "123456789|966367641600" ] && ok "DATEN: box_repo_bytes aus rinfo --json, Quote 900 GiB" || bad "DATEN: $(data box_repo_bytes)|$(data box_quota_bytes)"
+[ "$(data last_attempt_target)|$(data last_attempt_reason)" = "box|ssh" ] && ok "DATEN: last_attempt_target=box, reason=ssh" || bad "DATEN: $(data last_attempt_target)|$(data last_attempt_reason)"
+assert_out "Zusammenfassung: Box erreichbar" "repo_erreichbar: ja"
+[ "$(sort -u "$WORK/nk-rinfo-lock.log")" = gehalten ] && ok "Box-Abfrage unter der Repo-Sperre" || bad "Sperre bei der Box-Abfrage: $(cat "$WORK/nk-rinfo-lock.log" 2>/dev/null)"
+assert_no_out "kein Repo-Pfad der Box aus rinfo im Datenblock" "mnt/notkopie/vps-borg\"}"
+: > "$WORK/nk-fail"
+aw_status
+assert_rc "Ziel box, Box tot: rc=2" 2
+[ "$(data box_reachable)|$(data box_repo_bytes)" = "no|unknown" ] && ok "DATEN: box_reachable=no, Bytes unknown" || bad "DATEN: $(data box_reachable)|$(data box_repo_bytes)"
+rm -f "$WORK/state/fail-repo"
+aw_status
+assert_rc "Ziel box, Box tot, Lab0 da: trotzdem rc=2 (Repo des letzten Erfolgs)" 2
+rm -f "$WORK/nk-fail"
+aw_env lab0 2026-09-27T02:49:30+02:00
+: > "$WORK/state/fail-repo"
+aw_status
+assert_rc "Ziel lab0, Lab0 tot, Box da: rc=2" 2
+[ "$(data last_run_target)|$(data lab0_reachable)|$(data box_reachable)|$(data last_attempt_reason)" = "lab0|no|yes|none" ] && ok "DATEN: lab0, lab0 no, box yes, reason none" || bad "DATEN: $(data last_run_target)|$(data lab0_reachable)|$(data box_reachable)|$(data last_attempt_reason)"
+rm -f "$WORK/state/fail-repo"; : > "$WORK/nk-fail"
+aw_status
+assert_rc "Ziel lab0, Lab0 da, Box tot: rc=0" 0
+rm -f "$WORK/nk-fail"
+# Box-Erfolg verbucht, danach endete ein Lauf ohne nacht (Drop-in weg) → lab0.
+aw_env box 2026-09-20T02:00:00+02:00
+: > "$WORK/state/fail-repo"
+aw_status
+assert_rc "Lauf nach dem Box-Erfolg ohne nacht: Ziel lab0, Lab0 tot → rc=2" 2
+[ "$(data last_run_target)" = lab0 ] && ok "jüngeres Finished ohne nacht gilt als lab0" || bad "last_run_target=$(data last_run_target)"
+rm -f "$WORK/state/fail-repo"
+# Box als Ziel, aber kein Schlüssel mehr: nicht abfragbar heisst kein Rückweg.
+aw_env box 2026-09-27T02:49:30+02:00
+aw_status "$WORK/aw-leer"
+assert_rc "Ziel box ohne Schlüssel: rc=2" 2
+[ "$(data box_reachable)" = unknown ] && ok "DATEN: box_reachable=unknown" || bad "box_reachable=$(data box_reachable)"
+# Kein Stand dieses Helfers (keine nacht.env): lab0, unbekannte Versuche.
+rm -f "$AW_STATE/nacht.env" "$AW_STATE/ausweichprobe.env"
+aw_status
+assert_rc "ohne nacht.env: wie bisher" 0
+[ "$(data last_run_target)|$(data last_attempt_target)|$(data last_attempt_reason)|$(data box_probe_result)|$(data box_probe_end)" = "lab0|unknown|unknown|none|unknown" ] \
+  && ok "DATEN ohne nacht.env: lab0, unknown, unknown, none, unknown" || bad "DATEN: $(data last_run_target)|$(data last_attempt_target)|$(data last_attempt_reason)|$(data box_probe_result)|$(data box_probe_end)"
+# Fremde Werte in den Zustandsdateien werden nie durchgereicht.
+printf '%s\n' 'ziel=$(rm -rf /)' 'grund=ssh;evil' 'erfolg_ziel=box2' 'erfolg_ende=gestern' > "$AW_STATE/nacht.env"
+printf '%s\n' 'ende=morgen' 'ergebnis=yes' > "$AW_STATE/ausweichprobe.env"
+aw_status
+[ "$(data last_run_target)|$(data last_attempt_target)|$(data last_attempt_reason)|$(data box_probe_result)|$(data box_probe_end)" = "lab0|unknown|unknown|none|unknown" ] \
+  && ok "ungültige Werte in nacht.env/ausweichprobe.env → lab0/unknown/none" || bad "DATEN: $(data last_run_target)|$(data last_attempt_target)|$(data last_attempt_reason)|$(data box_probe_result)|$(data box_probe_end)"
+assert_no_out "kein Fremdwert im Ausgabestrom" "rm -rf"
+# Backup läuft: keines der Ziele wird gefragt.
+aw_env box 2026-09-27T02:49:30+02:00
+: > "$WORK/borgmatic-busy"; : > "$NK_LOG"
+aw_status
+assert_rc "Backup läuft: rc=0" 0
+[ "$(data lab0_reachable)|$(data box_reachable)" = "busy|busy" ] && ok "DATEN: beide busy" || bad "DATEN: $(data lab0_reachable)|$(data box_reachable)"
+[ ! -s "$NK_LOG" ] && ok "Box während des Backups nicht abgefragt" || bad "Box abgefragt"
+rm -f "$WORK/borgmatic-busy"
+: > "$WORK/ausweichprobe-busy"
+aw_status
+[ "$(data box_reachable)" = busy ] && assert_out "Ausweichprobe läuft: belegt" "repo: belegt (Ausweichprobe läuft" || bad "Ausweichprobe läuft, box_reachable=$(data box_reachable)"
+rm -f "$WORK/ausweichprobe-busy"
+
+echo "== ausweichprobe: Herkunft =="
+: > "$NK_LOG"
+aw_probe nk-cgroup-executor; assert_rc "ausweichprobe über den Executor abgewiesen" 64
+aw_probe nk-cgroup-run; assert_rc "ausweichprobe aus einem Lauf der Tür abgewiesen" 64
+aw_probe cg-borgmatic; assert_rc "ausweichprobe aus dem Nachtbackup abgewiesen" 64
+[ ! -s "$NK_LOG" ] && ok "abgewiesene Proben sprechen die Box nicht an" || bad "Box angesprochen"
+
+echo "== ausweichprobe: überspringt, wenn das Backup läuft oder der Timer naht =="
+rm -f "$AW_STATE/ausweichprobe.env"
+: > "$WORK/borgmatic-busy"
+aw_probe cg-ausweichprobe
+assert_rc "Backup läuft: übersprungen (rc=0)" 0
+assert_out "Grund busy" "übersprungen (busy)"
+[ "$(aw_value ausweichprobe.env grund)|$(aw_value ausweichprobe.env ergebnis)" = "busy|none" ] && ok "ausweichprobe.env: grund=busy, ergebnis=none" || bad "ausweichprobe.env: $(tr '\n' ' ' < "$AW_STATE/ausweichprobe.env")"
+rm -f "$WORK/borgmatic-busy"
+timer_json "$(timer_usec "$(( NOW + 2 * 3600 ))")"
+aw_probe cg-ausweichprobe
+assert_rc "Timer in 2 h: übersprungen" 0
+assert_out "Grund frist" "übersprungen (frist)"
+[ ! -s "$NK_LOG" ] && ok "übersprungene Proben sprechen die Box nicht an" || bad "Box angesprochen: $(cat "$NK_LOG")"
+timer_json "$(timer_usec "$(( NOW + 4 * 3600 ))")"
+
+echo "== ausweichprobe: check + probe, Ergebnisdatei =="
+aw_probe cg-ausweichprobe
+assert_rc "Probe ok (Timer in 4 h reicht)" 0
+assert_out "Ergebnis ok" "cockpit-ausweichprobe: ergebnis ok (check rc=0, probe ok)"
+grep -qF 'check|--only|repository|--force|--verbosity|1|--override' "$NK_LOG" && grep -qF 'extract|--archive|latest|--path|etc/borgmatic/cockpit-sources.patterns' "$NK_LOG" \
+  && ok "check --only repository und extract der Probe-Datei gegen die Box" || bad "Aufrufe: $(cut -d'|' -f1 "$NK_LOG" | tr '\n' ' ')"
+[ "$(aw_value ausweichprobe.env ergebnis)|$(aw_value ausweichprobe.env check_rc)|$(aw_value ausweichprobe.env probe)|$(aw_value ausweichprobe.env grund)" = "ok|0|ok|-" ] \
+  && ok "ausweichprobe.env: ok, check_rc=0, probe=ok" || bad "ausweichprobe.env: $(tr '\n' ' ' < "$AW_STATE/ausweichprobe.env")"
+[ "$(stat -c '%a %U' "$AW_STATE/ausweichprobe.env")" = "640 root" ] && ok "ausweichprobe.env root 0640" || bad "ausweichprobe.env $(stat -c '%a %U' "$AW_STATE/ausweichprobe.env")"
+PROBE_END="$(aw_value ausweichprobe.env ende)"
+aw_status
+[ "$(data box_probe_result)|$(data box_probe_end)" = "ok|$PROBE_END" ] && ok "DATEN: box_probe_result=ok, box_probe_end aus der Datei" || bad "DATEN: $(data box_probe_result)|$(data box_probe_end)"
+timer_json "$(timer_usec "$(( NOW + 1 * 3600 ))")"
+aw_probe cg-ausweichprobe
+[ "$(aw_value ausweichprobe.env ergebnis)|$(aw_value ausweichprobe.env ende)|$(aw_value ausweichprobe.env grund)" = "ok|$PROBE_END|frist" ] \
+  && ok "übersprungene Probe lässt das letzte Ergebnis stehen" || bad "ausweichprobe.env: $(tr '\n' ' ' < "$AW_STATE/ausweichprobe.env")"
+timer_json "$(timer_usec "$(( NOW + 16 * 3600 ))")"
+printf 'geändert\n' >> "$NK_ROOT/etc/borgmatic/cockpit-sources.patterns"
+aw_probe cg-ausweichprobe
+assert_rc "Live-Datei nach dem Archiv geändert: Wiederherstellung trotzdem bewiesen" 0
+[ "$(aw_value ausweichprobe.env ergebnis)|$(aw_value ausweichprobe.env probe)" = "ok|abweichend" ] && ok "ausweichprobe.env: ok, probe=abweichend" || bad "ausweichprobe.env: $(tr '\n' ' ' < "$AW_STATE/ausweichprobe.env")"
+cp "$WORK/nk-archived-probe" "$NK_ROOT/etc/borgmatic/cockpit-sources.patterns"
+: > "$WORK/nk-check-fail"
+aw_probe cg-ausweichprobe
+assert_rc "check mit Befund: rc=1" 1
+[ "$(aw_value ausweichprobe.env ergebnis)|$(aw_value ausweichprobe.env check_rc)" = "failed|1" ] && ok "ausweichprobe.env: failed, check_rc=1" || bad "ausweichprobe.env: $(tr '\n' ' ' < "$AW_STATE/ausweichprobe.env")"
+aw_status
+[ "$(data box_probe_result)" = failed ] && ok "DATEN: box_probe_result=failed" || bad "box_probe_result=$(data box_probe_result)"
+rm -f "$WORK/nk-check-fail"
+: > "$WORK/nk-no-extract"
+aw_probe cg-ausweichprobe
+assert_rc "nichts extrahiert: rc=1" 1
+[ "$(aw_value ausweichprobe.env ergebnis)|$(aw_value ausweichprobe.env probe)" = "failed|fehlgeschlagen" ] && ok "ausweichprobe.env: failed, probe=fehlgeschlagen" || bad "ausweichprobe.env: $(tr '\n' ' ' < "$AW_STATE/ausweichprobe.env")"
+rm -f "$WORK/nk-no-extract"
+
+echo "== Ausweichziel: nie prune/compact/delete/repair, nie Lab0 über die Box-Overrides =="
+if grep -qE '(^| )(prune|compact|delete|rdelete|recreate|break-lock)( |$)|--repair' "$WORK/borgmatic.log"; then
+  bad "verbotene Aktion: $(grep -E 'prune|compact|delete|recreate|break-lock|--repair' "$WORK/borgmatic.log" | head -n 2)"
+else
+  ok "kein prune/compact/delete/recreate/break-lock/--repair in allen Pfaden"
+fi
+awk -F'|' '{ print $1 }' "$NK_LOG" | sort -u | grep -vxE 'create|list|rinfo|check|extract' >/dev/null \
+  && bad "Box-Aktion ausserhalb der Liste: $(awk -F'|' '{ print $1 }' "$NK_LOG" | sort -u | tr '\n' ' ')" \
+  || ok "gegen die Box nur create/list/rinfo/check/extract"
+[ "$(grep -cF -- "$NK_REPO_OVERRIDE" "$NK_LOG")" = "$(wc -l < "$NK_LOG")" ] && ok "jeder Box-Aufruf nur gegen das Notkopie-Repo" || bad "Box-Aufruf ohne Notkopie-Ziel"
+for fn in run_nacht run_ausweichprobe status_query nacht_state ausweichprobe_write; do
+  if grep -qE '\b(prune|compact|rdelete|recreate|break-lock)\b|--repair|config\.yaml' < <(sed -n "/^$fn()/,/^}/p" "$HELPER"); then
+    bad "$fn kennt eine löschende Aktion oder liest config.yaml"
+  else
+    ok "$fn: keine löschende Aktion, kein config.yaml (Quelltext)"
+  fi
+done
 
 echo
 printf 'bestanden: %s, fehlgeschlagen: %s\n' "$PASS" "$FAIL"
