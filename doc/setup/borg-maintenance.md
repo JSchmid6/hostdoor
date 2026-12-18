@@ -197,7 +197,11 @@ das Backup über das Drop-in die paar Sekunden ab.
 | `/etc/sudoers.d/cockpit-executor` | `deploy/sudoers/cockpit-executor` | Zeile `cockpit-executor ALL=(root) NOPASSWD: /usr/local/sbin/cockpit-borg-action *` |
 | `/var/lib/wireguard-ops-cockpit/borg/last.unit`, `last.kind` | Laufzeit | zuletzt gestartete Wartungs-Unit und ihre Art, 0750 root — nur für die Anzeige; **der Laufzustand kommt aus systemd** (`systemctl is-active <unit>`) |
 | `/run/lock/cockpit-borg.lock` | Laufzeit | Sperre gegen zwei gleichzeitige Läufe auf demselben Repo: `check`/`repair` halten sie für die Dauer des Laufs, die Repo-Abfragen von `status` kurz (ist sie nach 60 s nicht frei, meldet `status` „belegt“ mit rc=0); das nächtliche Backup wartet auf sie |
-| `/etc/systemd/system/borgmatic.service.d/cockpit-borg-lock.conf` | `deploy/systemd/borgmatic-cockpit-borg-lock.conf` | Drop-in: das nächtliche Backup wartet auf die Sperre, statt an ihr zu scheitern |
+| `/etc/systemd/system/borgmatic.service.d/cockpit-borg-lock.conf` | `deploy/systemd/borgmatic-cockpit-borg-lock.conf` | Drop-in: das nächtliche Backup wartet auf die Sperre, statt an ihr zu scheitern (es wartet nur, es hält sie nicht) |
+| `/etc/systemd/system/borgmatic.service.d/zz-cockpit-ausweichziel.conf` | `deploy/systemd/borgmatic-cockpit-ausweichziel.conf` | Drop-in: ExecStart des Nachtbackups = `cockpit-borg-action nacht` (Lab0, sonst Ausweichziel Box, `doc/setup/ausweichziel.md`) |
+| `/etc/systemd/system/cockpit-borg-ausweichprobe.{service,timer}` | `deploy/systemd/cockpit-borg-ausweichprobe.*` | Monatsprobe der Box (`cockpit-borg-action ausweichprobe`), Timer vom Deploy aktiviert |
+| `/etc/ssh/ssh_config.d/cockpit-borg-ziele.conf` | `deploy/ssh/cockpit-borg-ziele.conf` | kurze Netzfristen (ConnectTimeout 15 s) für jedes ssh zu Lab0 und Box; nur installiert, wenn `ssh_config` das Verzeichnis lädt |
+| `/var/lib/wireguard-ops-cockpit/borg/nacht.env`, `ausweichprobe.env` | Laufzeit (`nacht`, `ausweichprobe`) | Ziel, Grund, Zeiten und rc der letzten Nacht bzw. Ergebnis der letzten Monatsprobe, 0640 root, atomar geschrieben; Quelle von `last_run_target` und `box_*` im DATEN-Block |
 | Journal der Unit | systemd | Fortschritt und Ergebnis jedes Laufs (`journalctl -u cockpit-borg-<verb>-<stamp>`); ein eigenes Logverzeichnis gibt es nicht mehr |
 
 Installiert werden Helfer und Drop-in von `deploy/vps/vps-cockpit-deploy.sh`
@@ -206,10 +210,12 @@ Terminal.
 
 ## Rückgabewerte
 
-`0` ok · `2` Repo nicht erreichbar (nur `status`) · `3` es läuft schon eine Wartung
+`0` ok · `2` das Repo des letzten erfolgreichen Laufs (Lab0 oder Ausweichziel Box, `last_run_target`)
+nicht erreichbar (nur `status`) · `3` es läuft schon eine Wartung
 oder zu wenig Frist bis zum Timer · `64` Aufruffehler · `67` falscher Host
 (`check`/`repair` auf einer Maschine ohne borgmatic) oder fehlende Umgebung ·
-`69` die Unit konnte nicht starten.
+`69` die Unit konnte nicht starten. `nacht` endet mit dem Rückgabecode seines borgmatic-Laufs (67,
+wenn die Box als Ausweichziel nicht eingerichtet ist), `ausweichprobe` mit 1 bei einem Befund.
 
 ## Grenzen (bewusst)
 
@@ -389,6 +395,15 @@ als eigene Unit (`cockpit-borg-notkopie-*`) unter `/run/lock/cockpit-borg.lock`;
 weist `check`/`repair` die Sperre ab und das Nachtbackup wartet. Ohne Rückweg startet so ein Lauf nur
 mit Jochens Freigabe (Backup-Riegel, 16.12.2026; die Ausnahme `emergency-copy` ist entfallen). Alles
 Weitere: `doc/setup/notkopie.md`.
+
+## Ausweichziel Box (`nacht`, `ausweichprobe`, 18.12.2026)
+
+Die Notkopie-Platte an der Box ist Ausweichziel des Nachtbackups (Jochen 17.12.2026): das Drop-in
+`zz-cockpit-ausweichziel.conf` macht `cockpit-borg-action nacht` zum ExecStart von
+`borgmatic.service`. Ist Lab0 per `rinfo` erreichbar (2 Versuche), läuft genau der bisherige Befehl,
+sonst `create --stats` nur auf die Box (ohne `check`). `status` fragt das Repo des letzten
+erfolgreichen Laufs ab (`last_run_target`), die 30-h-Regel zählt das frischeste verfügbare Ziel; eine
+Monatsprobe (`ausweichprobe`) prüft die Box. Alles Weitere: `doc/setup/ausweichziel.md`.
 
 ## Backup-Quellen ergänzen (`sources`, 02.11.2026)
 

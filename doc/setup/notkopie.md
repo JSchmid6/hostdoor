@@ -53,7 +53,8 @@ und dort nur als `/usr/local/sbin/cockpit-borg-action` (Selbstschutz wie `db-acc
 | `probe` | Wiederherstellungsprobe: `borgmatic extract --archive latest --path etc/borgmatic/cockpit-sources.patterns` in ein Wegwerf-Verzeichnis, sha256 gegen die Live-Datei | lesend |
 
 Es gibt **kein** prune, compact, delete, rdelete, recreate, `key change`, `break-lock`, `--repair`:
-`notkopie_borgmatic` nimmt nur `rcreate|create|rlist|list|check|extract` und weist `--repair`,
+`notkopie_borgmatic` nimmt nur `rcreate|create|rlist|rinfo|list|check|extract` (`rinfo --json` liest
+seit dem Ausweichziel `status` für den Platz der Box) und weist `--repair`,
 `--override`, `-c` ab. Backups löschen bleibt bei Jochen (Grundsatz 4).
 
 ## Ein Lauf der Notkopie (`cockpit-host-run`)
@@ -116,9 +117,11 @@ entfernen — die Daten auf der Platte bleiben (löschen nur Jochen).
 * **Append-only heisst auch: nichts wird je aufgeräumt.** Die Platte füllt sich mit jedem `create`.
   Aufräumen (prune/compact) braucht einen Schlüssel ohne `--append-only` und Jochens Freigabe — das
   liegt bewusst ausserhalb dieses Helfers.
-* **Ein Lauf ist kein Rückweg im Sinn der 30-h-Regel.** Die Tür prüft weiter nur das Nachtbackup
-  (`borgmatic.service`); die Notkopie hebt den Backup-Riegel nicht auf: solange Lab0 aus ist, braucht
-  jeder ändernde Lauf auf dem VPS (außer Notfall-Abschalten und Backup-Reparatur) Jochens Klick.
+* **Ein Notkopie-Lauf (`notkopie create`) ist kein Rückweg im Sinn der 30-h-Regel.** Die Tür prüft
+  nur das Nachtbackup (`borgmatic.service`). Seit dem Ausweichziel (18.12.2026,
+  `doc/setup/ausweichziel.md`) schreibt aber das Nachtbackup selbst auf die Box, wenn Lab0 nicht
+  verfügbar ist — und **dieser** Lauf zählt als Rückweg wie ein Lauf nach Lab0 (das frischeste
+  verfügbare Ziel). Der Handlauf `notkopie create` bleibt für Erstlauf und Sonderfälle.
 * Der Erstlauf (rund 600 GB über WireGuard) dauert viele Stunden. Während er läuft, wartet das
   Nachtbackup an der Sperre (es scheitert ohnehin, solange Lab0 aus ist); `stop` beendet ihn.
 * Die Konfiguration liest der Helfer nicht. Ihre `before_backup`-Hooks laufen bei der Notkopie mit,
@@ -138,8 +141,9 @@ entfernen — die Daten auf der Platte bleiben (löschen nur Jochen).
     Mit dem alten Layout (`location:`/`storage:`/`hooks:`) überschreibt borgmatic 1.8.3 die Werte aus diesen
     Abschnitten wieder: gemessen greifen dann weder `after_backup=[]` noch `repositories`. Die
     Konfiguration bleibt deshalb flach.
-* Ist Lab0 wieder da, bleibt die Notkopie eine zweite Kopie; ob sie weiterläuft (eigener Timer) oder
-  stillgelegt wird, entscheidet Jochen.
+* Ist Lab0 wieder da, bleibt die Box-Kopie als älterer Stand; das Nachtbackup läuft wieder nur nach
+  Lab0 (Ausweichziel, Jochen 17.12.2026: kein paralleles Doppel-Backup). Aufholen oder Aufräumen nur
+  mit Jochens Ja (`doc/setup/ausweichziel.md`).
 
 ## Prüfung
 
