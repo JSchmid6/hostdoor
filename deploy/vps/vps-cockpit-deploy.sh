@@ -482,8 +482,8 @@ rollback() {
 }
 # Before the checkout and the ERR trap: a refusal leaves the working tree the
 # services run from untouched and needs no rollback (no rebuild of the old stand).
-check_planted_config || { code=$?; rm -rf -- "$BACKUP"; exit "$code"; }
 check_ssh_include || { code=$?; rm -rf -- "$BACKUP"; exit "$code"; }
+check_planted_config || { code=$?; rm -rf -- "$BACKUP"; exit "$code"; }
 trap rollback ERR
 
 log "deploying $REPO_COMMIT over $OLD (restart mode: ${COCKPIT_RESTART_MODE:-now}, backup $BACKUP)"
