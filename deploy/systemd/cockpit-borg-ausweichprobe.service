@@ -1,0 +1,31 @@
+# Monatsprobe des Ausweichziels Box (doc/setup/ausweichziel.md, Karte t_c0f49629):
+# notkopie check (repository-only) und notkopie probe (eine Datei aus dem jüngsten
+# Box-Archiv gegen die Live-Datei). Übersprungen, wenn ein Backup, eine Wartung
+# oder die Notkopie läuft oder der nächste borgmatic.timer-Lauf < 3 h entfernt
+# ist. Ergebnis /var/lib/wireguard-ops-cockpit/borg/ausweichprobe.env und Journal.
+# Nur lesend: nie prune, compact, delete, --repair.
+[Unit]
+Description=Cockpit: monatliche Probe des Ausweichziels Box (check + Wiederherstellung)
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/cockpit-borg-action ausweichprobe
+# Härtung wie borgmatic.service (Distro-Unit; derselbe borgmatic, dieselben
+# Schlüssel unter /etc/cockpit-notkopie und /root/.cache/borg, die root gehören).
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=full
+CapabilityBoundingSet=CAP_DAC_READ_SEARCH CAP_NET_RAW
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+LockPersonality=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+# Der Repo-Check über USB dauert rund 1,5 h; er soll niemanden ausbremsen.
+Nice=10
+IOSchedulingClass=idle
+TimeoutStartSec=6h
