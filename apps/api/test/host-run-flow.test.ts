@@ -82,7 +82,7 @@ const planWith = (...manifests: Array<{ version: string }>) => [
 // exactly as on the host ("prompt length <n> exceeds verifier limit <bound>").
 const { validateRequest } = await import("../../agent-broker/src/index.mjs") as { validateRequest: (request: unknown) => unknown };
 
-async function setup(options: { plan: string; doorkeeper: string; intent?: string; ownedByAutomation?: boolean; diensteShow?: (path: string) => Record<string, unknown>; seed?: (database: CockpitDatabase, sessionId: string) => void; hostState?: () => Record<string, unknown> | null; instanceRole?: "vps" | "lab0" | null; borgStatus?: () => Record<string, unknown>; doorkeeperWait?: Promise<void>; logTail?: string; runStatus?: string; verifier?: () => Record<string, unknown>; runnerBroker?: boolean; forgejoFetch?: ForgejoFetch; packageOwners?: string[]; explainer?: string }) {
+async function setup(options: { plan: string; doorkeeper: string; intent?: string; ownedByAutomation?: boolean; diensteShow?: (path: string) => Record<string, unknown>; seed?: (database: CockpitDatabase, sessionId: string) => void; hostState?: () => Record<string, unknown> | null; instanceRole?: "vps" | "lab0" | null; borgStatus?: () => Record<string, unknown>; doorkeeperWait?: Promise<void>; logTail?: string; runStatus?: string; verifier?: () => Record<string, unknown>; runnerBroker?: boolean; forgejoFetch?: ForgejoFetch; packageOwners?: string[]; explainer?: string; planReview?: boolean }) {
   const dir = mkdtempSync(path.join(tmpdir(), "host-run-flow-"));
   cleanup.push(() => rmSync(dir, { recursive: true, force: true }));
   const seed = new CockpitDatabase(path.join(dir, "cockpit.sqlite"));
@@ -92,7 +92,7 @@ async function setup(options: { plan: string; doorkeeper: string; intent?: strin
   // Im Betrieb bestellt James mit seinem Automation-Konto; die Sitzung gehört
   // dann ihm, freigeben tut Jochens Admin-Sitzung.
   const owner = options.ownedByAutomation ? seed.createUser("hermes-automation", "unusable-random-password", "automation") : admin;
-  const bearer = options.ownedByAutomation ? seed.rotateApiToken(owner.id, "hermes", ["POST /api/hermes/runbook", "POST /api/hermes/jobs/:jobId/withdraw"]) : null;
+  const bearer = options.ownedByAutomation ? seed.rotateApiToken(owner.id, "hermes", ["POST /api/hermes/runbook", "POST /api/hermes/jobs/:jobId/withdraw", "POST /api/hermes/jobs/:jobId/plan-review"]) : null;
   const session = seed.upsertSession({ name: "hermes-flow", ownerId: owner.id, tmuxSessionName: "cockpit-hermes-flow", tmuxBackend: "tmux", terminalUrl: null });
   options.seed?.(seed, session.id);
   seed.close();
@@ -122,7 +122,7 @@ async function setup(options: { plan: string; doorkeeper: string; intent?: strin
   });
   const doorkeeperPrompts: string[] = [];
   const app = await createApp({
-    config: config(dir, { executorBrokerSocket: path.join(dir, "executor.sock"), executorBrokerSecret: BROKER_SECRET, agentBrokerSocket: path.join(dir, "agent.sock"), runnerBrokerSocket: options.runnerBroker === false ? null : path.join(dir, "agent.sock"), instanceRole: options.instanceRole ?? null, packageOwners: options.packageOwners ?? [] }),
+    config: config(dir, { executorBrokerSocket: path.join(dir, "executor.sock"), executorBrokerSecret: BROKER_SECRET, agentBrokerSocket: path.join(dir, "agent.sock"), runnerBrokerSocket: options.runnerBroker === false ? null : path.join(dir, "agent.sock"), instanceRole: options.instanceRole ?? null, packageOwners: options.packageOwners ?? [], planReview: options.planReview }),
     ...(options.forgejoFetch ? { forgejoFetch: options.forgejoFetch } : {}),
     hostRunReviewRunner: async (prompt) => { doorkeeperPrompts.push(prompt); await options.doorkeeperWait; return options.doorkeeper; },
     hostRunPollMs: 10,
@@ -140,8 +140,8 @@ async function setup(options: { plan: string; doorkeeper: string; intent?: strin
   };
   const intent = options.intent ?? "Keep the host's packages current";
   // 200 when the job is already finished at the answer (it stopped before the planner).
-  const submit = async (status = 202) => {
-    const created = await app.inject({ method: "POST", url: "/api/hermes/runbook", headers: bearer ? { authorization: `Bearer ${bearer}` } : { cookie }, payload: { intent, sessionId: session.id, timeoutMs: 0 } });
+  const submit = async (status = 202, order: Record<string, unknown> = {}) => {
+    const created = await app.inject({ method: "POST", url: "/api/hermes/runbook", headers: bearer ? { authorization: `Bearer ${bearer}` } : { cookie }, payload: { intent, sessionId: session.id, timeoutMs: 0, ...order } });
     expect(created.statusCode).toBe(status);
     return settled((created.json().jobId ?? created.json().id) as string);
   };
@@ -1088,5 +1088,172 @@ describe("host door: a package from Forgejo", () => {
     const job = await flow.submit();
     expect(job.status).toBe("blocked_prerequisite");
     expect(flow.doorkeeperPrompts).toHaveLength(0);
+  });
+});
+
+// Syntax test, plan preview and plan review before the doorkeeper
+// (COCKPIT_PLAN_REVIEW, card t_24e34c29). Regression case: the manifest of job
+// 803d78f3 (literal \n in `python3 -c "…"`), which the doorkeeper had passed.
+describe("syntax test, plan preview and plan review (card t_24e34c29)", () => {
+  const manifest803 = JSON.parse(readFileSync(new URL("./fixtures/job-803d78f3-manifest.json", import.meta.url), "utf8"));
+  const intentWith = (manifest: unknown, text = "Renew the protection reference") => `${text}\n\n\`\`\`host-run\n${JSON.stringify(manifest)}\n\`\`\`\n`;
+  const order = (flow: Awaited<ReturnType<typeof setup>>, payload: Record<string, unknown>) =>
+    flow.app.inject({ method: "POST", url: "/api/hermes/runbook", headers: { authorization: `Bearer ${flow.bearer}` }, payload: { timeoutMs: 0, ...payload } });
+  const answer = (flow: Awaited<ReturnType<typeof setup>>, jobId: string, payload: Record<string, unknown>, headers: Record<string, string> = { authorization: `Bearer ${flow.bearer}` }) =>
+    flow.app.inject({ method: "POST", url: `/api/hermes/jobs/${jobId}/plan-review`, headers, payload });
+  const audits = (flow: Awaited<ReturnType<typeof setup>>, action: string) => flow.inspect.listAuditsSince(action, "2000-01-01T00:00:00.000Z", 100);
+
+  it("switched off: the 803d78f3 manifest goes to the doorkeeper as before, and a plan review is refused", async () => {
+    const flow = await setup({ plan: "", doorkeeper: "VERDICT: pass", intent: intentWith(manifest803), ownedByAutomation: true });
+    const job = await flow.submit();
+    expect(flow.doorkeeperPrompts).toHaveLength(1);
+    // As today: it runs code from /opt/server-dienste whose stand the fake host cannot show.
+    expect(job.status).toBe("blocked_user_approval");
+    for (const key of ["syntaxCheck", "planPreview", "planReview"]) expect(job.output).not.toHaveProperty(key);
+    expect((job.output?.request as Record<string, unknown>)).not.toHaveProperty("planReview");
+    const refused = await order(flow, { intent: intentWith(manifest803), operation: "t_24e34c29", planReview: true });
+    expect(refused.statusCode).toBe(400);
+    expect(refused.json().message).toContain("switched off on this instance (COCKPIT_PLAN_REVIEW)");
+  });
+
+  it("switched on: the 803d78f3 manifest stops before any model with step, line and message, outside the breaker", async () => {
+    const flow = await setup({ plan: "", doorkeeper: "VERDICT: pass", intent: intentWith(manifest803), ownedByAutomation: true, planReview: true });
+    const job = await flow.submit();
+    expect(job.status).toBe("blocked_prerequisite");
+    const explanation = job.output?.explanation as { reason: string; evidence: string[] };
+    expect(explanation.reason).toMatch(/^Manifest syntax test failed: S1 \(one root step: check hashes and \.pyc.*\): Python, Zeile 1: python3 -c: unexpected character after line continuation character/);
+    expect(flow.doorkeeperPrompts).toHaveLength(0);
+    expect(flow.agentCalls).toHaveLength(0);
+    expect(flow.executorCalls.filter((call) => call.payload.action === "host.run")).toHaveLength(0);
+    expect(audits(flow, "hermes.change.failed")).toHaveLength(0);
+    expect(audits(flow, "hermes.host_run.syntax_failed")).toHaveLength(1);
+    const preview = job.output?.planPreview as string[];
+    expect(preview.length).toBeLessThanOrEqual(8);
+    expect(explanation.evidence).toContain(`Plan-Vorschau: ${preview.find((line) => line.startsWith("Syntaxtest: FEHLER"))}`);
+  });
+
+  it("switched on without a plan review: a good manifest runs through the doorkeeper and keeps its preview", async () => {
+    const flow = await setup({ plan: "", doorkeeper: "VERDICT: pass", intent: intentWith(hostRun, "Keep the host's packages current"), ownedByAutomation: true, planReview: true });
+    const job = await flow.submit();
+    expect(job.status).toBe("completed");
+    expect(flow.doorkeeperPrompts).toHaveLength(1);
+    expect(job.output?.syntaxCheck).toMatchObject({ errors: [], shellChecked: 3 });
+    expect(job.output?.planPreview).toContain("Syntaxtest: ok (bash -n 3, Python 0)");
+  });
+
+  describe("plan review", () => {
+    let otherToken = "";
+    const planned = () => setup({
+      plan: "", doorkeeper: "VERDICT: pass", intent: intentWith(hostRun, "Keep the host's packages current"), ownedByAutomation: true, planReview: true,
+      seed: (database) => {
+        const other = database.createUser("other-automation", "unusable-random-password", "automation");
+        otherToken = database.rotateApiToken(other.id, "other", ["POST /api/hermes/jobs/:jobId/plan-review"]);
+      },
+    });
+
+    it("waits before the doorkeeper; passt continues without any approval, envelope and policy as without the review", async () => {
+      const flow = await planned();
+      const waiting = await flow.submit(202, { operation: "t_plan", planReview: true });
+      expect(waiting.status).toBe("blocked_plan_review");
+      expect(flow.doorkeeperPrompts).toHaveLength(0);
+      expect(waiting.output?.planReview).toMatchObject({ round: 1, maxRounds: 2, breakerKey: "operation:t_plan" });
+      const evidence = (waiting.output?.explanation as { evidence: string[] }).evidence;
+      expect(evidence.length).toBeGreaterThan(0);
+      expect(evidence.length).toBeLessThanOrEqual(8);
+      expect(evidence.every((line) => line.startsWith("Plan-Vorschau: "))).toBe(true);
+
+      const passed = await answer(flow, waiting.id, { antwort: "passt" });
+      expect(passed.statusCode).toBe(202);
+      const job = await flow.settled(waiting.id);
+      expect(job.status).toBe("completed");
+      expect(flow.doorkeeperPrompts).toHaveLength(1);
+      expect(job.output?.approval).toBeUndefined();
+      const envelope = job.output?.envelope as Record<string, unknown>;
+      expect(envelope.operatorApproved).toBeFalsy();
+      expect(envelope.gatePassed).toBe(true);
+      expect(audits(flow, "hermes.change.approved")).toHaveLength(0);
+      expect(audits(flow, "hermes.host_run.plan_review")[0].details).toMatchObject({ answer: "passt", round: 1, breakerKey: "operation:t_plan" });
+
+      // The same order without a plan review: the same policy, plan and manifest under the envelope.
+      const reference = await flow.submit(202, { operation: "t_ref" });
+      expect(reference.status).toBe("completed");
+      expect(job.output?.policy).toEqual(reference.output?.policy);
+      const referenceEnvelope = reference.output?.envelope as Record<string, unknown>;
+      for (const key of ["manifestHash", "planHash", "policyHash", "capabilities", "gatePassed", "operatorApproved"]) expect(envelope[key]).toEqual(referenceEnvelope[key]);
+
+      const again = await answer(flow, waiting.id, { antwort: "passt" });
+      expect(again.statusCode).toBe(409);
+    });
+
+    it("nachschaerfen and so_nicht withdraw the job; after two refusals no further round is offered", async () => {
+      const flow = await planned();
+      const first = await flow.submit(202, { operation: "t_rounds", planReview: true });
+      const refused = await answer(flow, first.id, { antwort: "so_nicht", text: "Rueckweg fehlt" });
+      expect(refused.statusCode).toBe(200);
+      expect(refused.json().job).toMatchObject({ status: "withdrawn", output: { withdrawal: { reason: "plan review: so_nicht: Rueckweg fehlt" } } });
+
+      const second = await flow.submit(202, { operation: "t_rounds", planReview: true });
+      expect(second.output?.planReview).toMatchObject({ round: 2 });
+      expect((await answer(flow, second.id, { antwort: "nachschaerfen", text: "Check fehlt" })).json().job.status).toBe("withdrawn");
+
+      const third = await flow.submit(202, { operation: "t_rounds", planReview: true });
+      expect(third.status).toBe("blocked_prerequisite");
+      expect((third.output?.explanation as { reason: string }).reason).toContain("no further vote is offered, the case is the operator's");
+      expect(flow.doorkeeperPrompts).toHaveLength(0);
+      expect(audits(flow, "hermes.host_run.plan_review").map((audit) => [audit.details.answer, audit.details.round]).sort()).toEqual([["nachschaerfen", 2], ["so_nicht", 1]]);
+      // Another operation has its own rounds.
+      expect((await flow.submit(202, { operation: "t_other", planReview: true })).status).toBe("blocked_plan_review");
+    });
+
+    it("only the ordering account answers: another automation account, the admin session, a job not waiting, a bad answer", async () => {
+      const flow = await planned();
+      const waiting = await flow.submit(202, { operation: "t_who", planReview: true });
+      expect((await answer(flow, waiting.id, { antwort: "passt" }, { authorization: `Bearer ${otherToken}` })).statusCode).toBe(403);
+      expect((await answer(flow, waiting.id, { antwort: "passt" }, { cookie: flow.cookie })).statusCode).toBe(403);
+      expect((await answer(flow, waiting.id, { antwort: "ja" })).statusCode).toBe(400);
+      expect((await answer(flow, waiting.id, { antwort: "passt", text: 5 })).statusCode).toBe(400);
+      expect(flow.inspect.getJob(waiting.id)?.status).toBe("blocked_plan_review");
+      const plain = await flow.submit(202, { operation: "t_plain" });
+      expect(plain.status).toBe("completed");
+      expect((await answer(flow, plain.id, { antwort: "passt" })).statusCode).toBe(409);
+      expect(audits(flow, "hermes.host_run.plan_review")).toHaveLength(0);
+      // James may withdraw a job that waits for his vote.
+      const withdrawn = await flow.app.inject({ method: "POST", url: `/api/hermes/jobs/${waiting.id}/withdraw`, headers: { authorization: `Bearer ${flow.bearer}` }, payload: { reason: "Karte erledigt" } });
+      expect(withdrawn.statusCode).toBe(200);
+    });
+
+    it("without an answer before the deadline the job lapses and nothing runs", async () => {
+      const flow = await planned();
+      const expire = (jobId: string) => {
+        const job = flow.inspect.getJob(jobId)!;
+        flow.inspect.updateJob(jobId, { status: job.status, output: { ...job.output, planReview: { ...(job.output?.planReview as Record<string, unknown>), expiresAt: new Date(Date.now() - 1000).toISOString() } } });
+      };
+      const late = await flow.submit(202, { operation: "t_late", planReview: true });
+      expire(late.id);
+      const refused = await answer(flow, late.id, { antwort: "passt" });
+      expect(refused.statusCode).toBe(409);
+      expect(refused.json().message).toContain("expired");
+      expect(flow.inspect.getJob(late.id)).toMatchObject({ status: "withdrawn", output: { planReview: { expired: true }, withdrawal: { reason: "plan review expired without an answer" } } });
+
+      const silent = await flow.submit(202, { operation: "t_silent", planReview: true });
+      const fresh = await flow.submit(202, { operation: "t_fresh", planReview: true });
+      expire(silent.id);
+      flow.app.expireDuePlanReviews!();
+      expect(flow.inspect.getJob(silent.id)?.status).toBe("withdrawn");
+      expect(flow.inspect.getJob(fresh.id)?.status).toBe("blocked_plan_review");
+      expect(flow.doorkeeperPrompts).toHaveLength(0);
+      expect(flow.executorCalls.filter((call) => call.payload.action === "host.run")).toHaveLength(0);
+    });
+
+    it("refuses a plan review without operation, of another type, or for a planner's plan", async () => {
+      const flow = await planned();
+      expect((await order(flow, { intent: intentWith(hostRun), planReview: true })).statusCode).toBe(400);
+      expect((await order(flow, { intent: intentWith(hostRun), operation: "t_x", planReview: "yes" })).statusCode).toBe(400);
+      // Stopped before the planner, already at the answer (200).
+      const job = await flow.submit(200, { intent: "Keep the host's packages current, plan it yourself", operation: "t_planner", planReview: true });
+      expect(job.status).toBe("blocked_prerequisite");
+      expect((job.output?.explanation as { reason: string }).reason).toContain("needs the host-run manifest in the trusted intent");
+      expect(flow.agentCalls).toHaveLength(0);
+    });
   });
 });

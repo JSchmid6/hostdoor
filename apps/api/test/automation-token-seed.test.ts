@@ -51,7 +51,7 @@ describe("cockpit-automation-token-seed", () => {
   it("creates hermes-automation and the hermes-tresor token; the API then accepts exactly the scoped routes", () => {
     const out = seed();
     expect(out.code).toBe(0);
-    expect(JSON.parse(out.stdout)).toMatchObject({ ok: true, action: "created", accountCreated: true, scopes: 13 });
+    expect(JSON.parse(out.stdout)).toMatchObject({ ok: true, action: "created", accountCreated: true, scopes: 14 });
     const identity = inspect().findUserByApiToken(`cpt_${RAW}`);
     expect(identity?.actor).toMatchObject({ username: "hermes-automation", role: "automation" });
     expect(identity?.scopes).toContain("POST /api/hermes/runbook");

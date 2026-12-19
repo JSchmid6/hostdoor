@@ -44,6 +44,10 @@ export interface AppConfig {
   // COCKPIT_DECISION_CARD=off schaltet Erklärer und Karte ab, die Startseite zeigt
   // dann die bisherige Ansicht (der Rückweg ohne neuen Build).
   decisionCards?: boolean;
+  // Syntaxtest, Plan-Vorschau und Abstimmung vor dem Türsteher (Karte t_24e34c29,
+  // doc/setup/host-run.md 2d): COCKPIT_PLAN_REVIEW=on schaltet sie ein; Vorgabe
+  // aus, dann läuft ein host-run-Manifest wie bisher direkt zum Türsteher.
+  planReview?: boolean;
   // Package source of the host door (card t_d7d34cf5, doc/setup/host-run.md 2c):
   // the operator's Forgejo, read with a read-only token from forgejo.env (root-
   // owned, read by the API unit as an optional EnvironmentFile). Without URL and
@@ -119,6 +123,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     webUrl: env.COCKPIT_WEB_URL?.trim() || null,
     instanceRole: instanceRoleOf(env.COCKPIT_INSTANCE_ROLE),
     decisionCards: (env.COCKPIT_DECISION_CARD || "on").trim().toLowerCase() !== "off",
+    planReview: (env.COCKPIT_PLAN_REVIEW || "off").trim().toLowerCase() === "on",
     forgejoUrl: env.COCKPIT_FORGEJO_URL?.trim() || null,
     forgejoToken: env.COCKPIT_FORGEJO_TOKEN?.trim() || null,
     forgejoCaFile: env.COCKPIT_FORGEJO_CA?.trim() || null,

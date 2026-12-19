@@ -15,6 +15,9 @@ export type JobStatus =
   // Der Host war mit einem anderen Lauf belegt, bis das Freigabefenster ablief;
   // auf dem Host lief nichts. Wiederholbar, zählt nicht zum Circuit Breaker.
   | "blocked_runner_busy"
+  // Wartet auf die Abstimmung des Bestellers über die Plan-Vorschau
+  // (COCKPIT_PLAN_REVIEW, Karte t_24e34c29); keine Freigabe, auf dem Host lief nichts.
+  | "blocked_plan_review"
   | "failed_execution"
   | "failed_verification"
   | "rollback_completed"
