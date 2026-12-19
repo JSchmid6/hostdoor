@@ -26,6 +26,8 @@ Sandkasten.
 ```
 Planer ──► Plan mit einem ```host-run-Manifest (cockpit-host-run/v1)
            (steht das Manifest im Intent, ist es der Plan; kein Planer-Lauf, Abschnitt 5)
+        ──► nur mit COCKPIT_PLAN_REVIEW=on: Syntaxtest, Plan-Vorschau, auf Wunsch Abstimmung
+              mit dem Besteller (Abschnitt 2d); ein Syntaxfehler stoppt vor jedem Modell
         ──► Türsteher: isolierter Safety-Reviewer liest die konkreten Schritte
               (deterministische Treffer gehen als Fokus mit)
         ──► pass: API signiert den Envelope (HMAC, manifestHash, Ablauf, host.run)
@@ -477,6 +479,82 @@ Ehrliche Grenzen: Der Freigabe-Kommentar im PR kann mit dem Token des Agenten ge
 zweiter Mensch. Die eigentliche Sicherung bleibt, dass der Türsteher jede Zeile liest. Ein Diff gegen
 den vorigen Stand zeigt die API nicht — sie zeigt immer die ganzen Dateien.
 
+## 2d. Syntaxtest, Plan-Vorschau und Abstimmung vor dem Türsteher (19.12.2026, Karte t_24e34c29)
+
+Anlass: Job 803d78f3 (17.12.2026, `failed_verification`) scheiterte in Schritt 1 an
+`python3 -I -B -c "…\n…"` mit literalem `\n` („unexpected character after line continuation
+character“). Der Türsteher hatte das Manifest freigegeben. `bash -n` allein hätte den Fehler
+nicht gefunden (Rückgabe 0 für alle Schritte und Checks, belegt im Test); der Fehler steckt im
+Python *im* Shell-Text. Konzept und Entscheidungen: Wissensseite „Cockpit: Plan-Vorschau,
+Syntaxtest und Abstimmung vor der Freigabe“.
+
+Schalter `COCKPIT_PLAN_REVIEW` (in `api.env`, Vorgabe `off`). Aus: der Weg ist bit-gleich zum
+bisherigen, kein neues Feld am Job, `planReview: true` in einer Bestellung wird mit 400
+abgewiesen (statt still ohne Abstimmung zu laufen). An: für **jedes** host-run-Manifest, nach dem
+Parsen und vor `reviewHostRun`, in dieser Reihenfolge:
+
+1. **Syntaxtest** (`apps/api/src/host-run-syntax.ts`, rein statisch, nichts aus dem Plan wird
+   ausgeführt): je `run` von Schritten und Checks `/bin/bash --noprofile --norc -n` (Skript über
+   stdin, leere Umgebung, 5 s), dazu das Python darin per `ast.parse` (`python3 -I -S`, Code als
+   JSON über stdin, ein Aufruf je Manifest): das Argument von `python3 -c` (auch `-I`/`-B`/`-IBc…`,
+   `python`, `/usr/bin/python3`, hinter `env`/`timeout`/`nice`/`sudo`/…, in `$(…)`, `` `…` ``,
+   `<(…)` und `bash -c '…'`) sowie Heredoc- und Here-String-Körper, die `python3 -` bzw. `python3`
+   liest. Die Wort-Zerlegung folgt bash (einfache Anführungszeichen, Doppelquotes mit Backslash nur
+   vor Dollar, Backtick, Anführungszeichen, Backslash und Zeilenwechsel, `$'…'`, Zeilenfortsetzung, Kommentare, `;` `&&` `||` `|`,
+   Zeilenwechsel, Umleitungen, `<<-`). **Nicht geprüft** (mit Schritt ausgewiesen, nie still „ok“):
+   Code aus Variablen oder Ersetzungen (`python3 -c "$CODE"`), Heredoc mit unquotiertem
+   Begrenzer und `$`/`` ` ``/`\` im Körper, Python aus einer Pipe oder Datei, `python3 -c` als
+   Argument eines anderen Befehls (`find -exec`, `docker exec`, `ssh`), nicht zerlegbarer Text,
+   fehlendes `python3` am Host der API (dann läuft nur `bash -n`). Ein Fehler (Schritt, Zeile,
+   Meldung) beendet den Job sofort als `blocked_prerequisite` mit Grund
+   `Manifest syntax test failed: S1 (<name>): Python, Zeile 1: python3 -c: <Meldung>`, vor jedem
+   Modelllauf; Audit `hermes.host_run.syntax_failed`; zählt nicht zum Circuit Breaker (nichts lief).
+   „Kein Netz“ heißt hier: es wird nichts ausgeführt, also auch nichts verbunden; eine eigene
+   Netz-Sperre (Namespace) für `bash -n`/`ast.parse` gibt es nicht. Die Python-Version ist die am
+   Host der API; die API läuft auf demselben Host wie der Lauf (VPS, Lab0, box).
+2. **Plan-Vorschau** (höchstens 8 Zeilen, deterministisch, ohne Sprachmodell): Name/Zweck,
+   ändert das System oder nur lesen (`mutates`), Zahl Schritte/Checks/Neustarts (und Paket),
+   Risiko-Klassen, Rückweg, Ergebnis des Syntaxtests samt „nicht geprüft“, Hinweise aus
+   `classifyHostRunFocus` (nur die Arten, z. B. `protected-path ×2`). Kein Skripttext steht darin.
+   Ablage `output.planPreview` und `output.syntaxCheck` (bleiben über alle späteren Stände am Job),
+   als `Plan-Vorschau: …`-Zeilen in `explanation.evidence` beim Stopp, beim Warten auf die
+   Abstimmung und in der Phase `reviewing` (`cockpit_einblick was=job` zeigt sie).
+3. **Abstimmung** (nur mit `planReview: true` in `POST /api/hermes/runbook`; braucht `operation`,
+   sonst 400, und ein Manifest im Intent — ein Planer-Plan entstünde nach „passt“ neu, daher dann
+   `blocked_prerequisite` vor dem Planer): Status `blocked_plan_review`, `output.planReview`
+   (`round`, `maxRounds` 2, `breakerKey`, `expiresAt` = jetzt + Freigabefenster
+   `COCKPIT_APPROVAL_TTL_MINUTES`, `manifestHash`), Audit `hermes.host_run.plan_review_requested`.
+   Der Besteller antwortet mit `POST /api/hermes/jobs/:jobId/plan-review`,
+   Body `{ "antwort": "passt" | "nachschaerfen" | "so_nicht", "text"?: "…" }` (Text höchstens 500
+   Zeichen, nur Ablage):
+   - `passt`: der Job läuft weiter zum Türsteher (neu gestartet aus dem gespeicherten Auftrag mit
+     `planReviewPassed`; Syntaxtest erneut, keine zweite Abstimmung). **Keine Freigabe:** kein
+     `approval`, kein `operatorApproved`, Envelope, Policy, Risiko- und Backup-Riegel entstehen
+     danach genau wie ohne Abstimmung (Test vergleicht Policy und Envelope-Hashes).
+   - `nachschaerfen` / `so_nicht`: der Job wird `withdrawn` (`withdrawal.reason`
+     `plan review: <antwort>: <text>`). James bestellt neu (nächste Runde); das Manifest wird nie
+     aus der Antwort übernommen (Abschnitt 5).
+   - Jede Antwort: Audit `hermes.host_run.plan_review` (Konto, `answer`, `round`, `breakerKey`, Text).
+   - Runden: höchstens 2 je Vorgang (`breakerKey` wie beim Circuit Breaker, also `operation:<id>`),
+     gezählt sind abgelehnte Antworten der letzten 72 h. Nach der zweiten Absage bietet das Cockpit
+     keine Abstimmung mehr an: eine weitere Bestellung mit `planReview` endet `blocked_prerequisite`
+     („no further vote is offered, the case is the operator's“, Audit
+     `hermes.host_run.plan_review_exhausted`); James bringt den Fall zu Jochen.
+   - Frist: ohne Antwort bis `expiresAt` verfällt der Job (`withdrawn`, `planReview.expired`,
+     Grund „plan review expired without an answer“, Audit `hermes.host_run.plan_review_expired`) —
+     im 30-s-Takt des Schedulers oder spätestens bei einer verspäteten Antwort (409). Nichts läuft.
+   - Wer: nur das Automation-Konto, das den Job bestellt hat (Scope
+     `POST /api/hermes/jobs/:jobId/plan-review`); ein fremdes Konto 403 (Audit
+     `hermes.host_run.plan_review_refused`), jede Sitzung inklusive Admin 403 (Jochen entscheidet
+     über die Freigabe-Route). Falscher Status oder Doppelantwort: 409. Ungültige `antwort`: 400.
+   - James kann einen wartenden Job auch zurückziehen (`blocked_plan_review` steht in der Liste der
+     zurückziehbaren Status).
+
+Türsteher, Policy, Backup- und Risiko-Riegel, Envelope, Verifier und Jochens Klick sind nicht
+verändert; der Syntaxtest ist keine Sicherheitsentscheidung, sondern ein Stopp für ein kaputtes
+Manifest. Ausrollen: Schalter je Instanz in `api.env`; der Token von James braucht den neuen
+Scope (`deploy/config/automation-scopes.json` gilt nur für neu angelegte Konten).
+
 ## 3. Tür
 
 `deploy/helpers/cockpit-host-run` (installiert als
@@ -873,6 +951,10 @@ Mehrbyte-Zeichen verbrauchen vom selben Budget; darüber endet der Job als unvol
 (`blocked_prerequisite`), nie als Lauf. Für Bestell-Skripte empfiehlt sich deshalb eine Obergrenze
 von 40 000 Zeichen.
 
+Mit `COCKPIT_PLAN_REVIEW=on` prüft das Cockpit ein solches Manifest vor dem Türsteher statisch auf
+Syntax und kann es dem Besteller zur Abstimmung vorlegen (Abschnitt 2d). Auch dann gilt: die
+Antwort ändert das Manifest nie; „nachschärfen“ heißt neu bestellen.
+
 ## 6. Ehrliche Grenze
 
 Den Schlüssel zur Tür — die Zugangsdaten für die Cockpit-API, mit denen James Läufe bestellt —
@@ -1032,6 +1114,18 @@ hebt. Der Normalfall ist Durchlaufen. Das gilt für beide Prüfungen: den Türst
   mit Operator-Meldung, Erkennung schlägt `false`, Aufräumen sshd → dpkg → apt-get -f → Dienste;
   ein lesender Lauf räumt nach einem gescheiterten apt-Schritt nicht auf, meldet nur `dpkg --audit`).
 - `apps/api/test/state-steps.test.ts`: die Erkennung und die Kennzeichnung im Manifest.
+- `apps/api/test/host-run-syntax.test.ts` (Abschnitt 2d): das Manifest von Job 803d78f3
+  (`test/fixtures/job-803d78f3-manifest.json`) wird mit Schritt, Zeile und Meldung abgelehnt,
+  `bash -n` allein lässt es durch; gutes Manifest; bash-Fehler mit Zeile; Heredoc und Check;
+  bash-treue Zerlegung (Quotes, `$'…'`, Fortsetzung, Kommentare, Operatoren, `$(…)`, `bash -c`);
+  „nicht geprüft“ statt ok (Variable, Pipe, Datei, Heredoc mit Ersetzung, `find -exec`, nicht
+  zerlegbar, kein `python3`); Plan-Vorschau ≤ 8 Zeilen ohne Skripttext.
+- `apps/api/test/host-run-flow.test.ts`, Block „syntax test, plan preview and plan review“: Schalter
+  aus (Türsteher wie bisher, kein neues Feld, `planReview` 400), Schalter an (803d78f3 stoppt vor
+  jedem Modell, außerhalb des Breakers), Abstimmung (`passt` ohne Freigabe, Policy und Envelope wie
+  ohne Abstimmung; Doppelantwort; `so_nicht`/`nachschaerfen` ziehen zurück, Runde 3 wird nicht
+  angeboten; fremdes Konto, Admin, falscher Status; Fristablauf per Antwort und per Takt; ohne
+  `operation`, Planer-Plan).
 - `apps/api/test/host-run.test.ts`: Manifest, Fokus (der `/etc/apt`-Fall stoppt nicht mehr),
   Prompt, Belegprüfung, Entscheidung, Ergebnis; Code aus geprüften Repos (Pfade, Helfer-Antwort,
   Nachweis aus der Job-Datenbank, Stand-Gründe, Budget, Belege auf `F<n>:L<zeile>`).

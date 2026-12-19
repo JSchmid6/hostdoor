@@ -299,6 +299,7 @@ einen Plan entscheidet weiter nur Jochen über die Freigabe-Route.
 | `GET /api/inbox` | Sitzung; Automation nur mit Scope | `cards` (je `hermes-change`-Karte mit gültiger Entscheidungskarte zusätzlich `decision`), `status` (`lastRuns`, `backup`, `disk`), `reorders`, `attention`, `reviewFindings`, `generatedAt` |
 | `POST /api/hermes/jobs/:jobId/reactivate` | James' Token mit Scope, oder Sitzung | abgelaufenen, nie entschiedenen Job mit neuer Frist versehen (keine Freigabe; max. 3×, max. 72 h) |
 | `POST /api/hermes/jobs/:jobId/withdraw` | James' Token mit Scope (nur Automation) | eigenen Job zurückziehen, solange auf dem Host nichts lief; Body `{ reason }` (Pflicht); Status `withdrawn` |
+| `POST /api/hermes/jobs/:jobId/plan-review` | James' Token mit Scope (nur das bestellende Automation-Konto) | Abstimmung über die Plan-Vorschau (`blocked_plan_review`, nur mit `COCKPIT_PLAN_REVIEW=on`); Body `{ antwort: passt\|nachschaerfen\|so_nicht, text? }`; `passt` ist keine Freigabe, `host-run.md` 2d |
 | `POST /api/inbox/jobs/:jobId/reorder` | Sitzung (nicht Automation) | abgelaufenen Job schließen, Neubestellung anmelden; Body `{ note? }` |
 | `POST /api/inbox/retention/:anomalyId/keep` | Admin-Sitzung | Anomalie ablehnen = angehalten lassen; Body `{ reason }` |
 
