@@ -185,8 +185,11 @@ Jochens Ja.
   (jüngeres „Finished“ ohne `nacht`); `nacht.env` darf liegen bleiben.
 * Monatsprobe aus: `systemctl disable --now cockpit-borg-ausweichprobe.timer`.
 * Netzfristen aus: `/etc/ssh/ssh_config.d/cockpit-borg-ziele.conf` entfernen.
-* Ein self.update auf einen Stand davor nimmt alles weg, was dieser Deploy installiert hat (Rückfall
-  über die Tabelle); das Zustandsverzeichnis bleibt (leer oder mit den zwei Dateien, harmlos).
+* Ein self.update auf einen Stand davor ist **kein** Rückweg: Es läuft das installierte (neuere)
+  Deploy-Skript samt neuerer Tabelle gegen den älteren Checkout, erwartet dort die neuen Dateien,
+  `install_table` scheitert, und der Rollback lässt den Host fail-safe auf diesem Stand. Rückweg ist der
+  Handweg (die Punkte oben) oder ein Vorwärts-Revert (neuer Commit, der die Änderung zurücknimmt, dann
+  self.update). Das Zustandsverzeichnis bleibt in jedem Fall (leer oder mit den zwei Dateien, harmlos).
 
 ## Ausrollen
 
