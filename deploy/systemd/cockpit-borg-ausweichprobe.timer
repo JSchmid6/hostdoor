@@ -1,0 +1,13 @@
+# Monatsprobe des Ausweichziels Box (doc/setup/ausweichziel.md): am 7. jedes
+# Monats gegen Mittag, fern vom Nachtbackup. Läuft auch, wenn Lab0 da ist
+# (die Platte altert trotzdem).
+[Unit]
+Description=Cockpit: monatliche Probe des Ausweichziels Box
+
+[Timer]
+OnCalendar=*-*-07 11:00
+RandomizedDelaySec=1h
+Persistent=true
+
+[Install]
+WantedBy=timers.target

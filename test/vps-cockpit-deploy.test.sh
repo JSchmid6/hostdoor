@@ -22,6 +22,10 @@
 # The AppArmor profile bwrap-userns-restrict (card t_79e9f6d6): installed and loaded,
 # unloaded again on a rollback when it was absent, the previous one reloaded when it was
 # there, left alone (neither written nor loaded) while a package owns it.
+# The fallback target box (card t_c0f49629): the zz- drop-in, the probe unit and timer
+# (enabled) and the ssh time limits land next to foreign files and go away again on a
+# rollback (with the timer's enable link); /etc/ssh/ssh_config without the Include of
+# ssh_config.d stops the deploy with 72 before the checkout.
 #
 # Everything lives below one fresh mktemp directory under /tmp; the harness
 # refuses to run otherwise. Call as root (install -o root):
@@ -154,7 +158,7 @@ make_dist() { # make_dist [kaputt] — v<ver>/ with the tarball and SHASUMS256.t
 
 targets() { grep -oE '^  "[^"|]+\|[^"|]+\|' "$SCRIPT" | cut -d'|' -f2 | sed -E \
   -e 's#\$LIB#/usr/local/lib/wireguard-ops-cockpit#' -e 's#\$SBIN#/usr/local/sbin#' \
-  -e 's#\$UNITS#/etc/systemd/system#' -e 's#\$SUDOERS#/etc/sudoers.d/cockpit-executor#' -e 's#^\$ROOT##'; }
+  -e 's#\$UNITS#/etc/systemd/system#' -e 's#\$SUDOERS#/etc/sudoers.d/cockpit-executor#' -e 's#\$SSH_CONFIG_D#/etc/ssh/ssh_config.d#' -e 's#^\$ROOT##'; }
 fresh_host() { # fresh_host [ohne-runtime] — half the targets with old bytes, the other half absent; repo at A
   rm -rf "$FIX/root" "$FIX/repo" "$FIX/calls.log" "$FIX/fail-visudo" "$FIX/fail-build" "$FIX/fail-webbuild" "$FIX/web-active" \
     "$FIX/web-built" "$FIX/web-swapped" "$FIX/web-stale" "$FIX/fail-webps" "$FIX/runner-exists" "$FIX/fail-parser" "$FIX/pkg-owned"
@@ -168,6 +172,12 @@ fresh_host() { # fresh_host [ohne-runtime] — half the targets with old bytes, 
   # werden.
   mkdir -p "$FIX/root/etc/systemd/system/borgmatic.service.d"
   printf '%s\n' "FREMD nach-gitlab-backup.conf" > "$FIX/root/etc/systemd/system/borgmatic.service.d/nach-gitlab-backup.conf"
+  # Das Hand-Drop-in, das ExecStart heute setzt: unser zz-Drop-in sortiert danach und
+  # lässt es liegen. ssh_config lädt ssh_config.d wie auf Ubuntu.
+  printf '%s\n' "FREMD nur-sichern-und-pruefen.conf" > "$FIX/root/etc/systemd/system/borgmatic.service.d/nur-sichern-und-pruefen.conf"
+  mkdir -p "$FIX/root/etc/ssh/ssh_config.d"
+  printf '%s\n' "# fixture" "Include /etc/ssh/ssh_config.d/*.conf" "Host *" "    SendEnv LANG LC_*" > "$FIX/root/etc/ssh/ssh_config"
+  printf '%s\n' "FREMD 50-cloud.conf" > "$FIX/root/etc/ssh/ssh_config.d/50-cloud.conf"
   g clone -q "$FIX/origin.git" "$FIX/repo" 2>/dev/null; git -C "$FIX/repo" checkout -q -B main "$A"
   local i=0 target
   while IFS= read -r target; do
@@ -221,6 +231,13 @@ check "Runner: Neustart und self-update.env nennen den Runner" 'grep -q "^system
 check "R2: Drop-in borgmatic.service.d/cockpit-borg-lock.conf installiert" '[ "$(cat "$FIX/root/etc/systemd/system/borgmatic.service.d/cockpit-borg-lock.conf")" = "B deploy/systemd/borgmatic-cockpit-borg-lock.conf" ]'
 check "R2: fremdes Drop-in unberührt" '[ "$(cat "$FIX/root/etc/systemd/system/borgmatic.service.d/nach-gitlab-backup.conf")" = "FREMD nach-gitlab-backup.conf" ]'
 check "R2: Drop-in lässt das Backup auf die Sperre warten" 'grep -qx "ExecStartPre=/usr/bin/flock /run/lock/cockpit-borg.lock /bin/true" "$HERE/../deploy/systemd/borgmatic-cockpit-borg-lock.conf"'
+check "Ausweichziel: zz-Drop-in, Probe-Unit und -Timer, ssh-Fristen installiert" '[ "$(cat "$FIX/root/etc/systemd/system/borgmatic.service.d/zz-cockpit-ausweichziel.conf")" = "B deploy/systemd/borgmatic-cockpit-ausweichziel.conf" ] && [ "$(cat "$FIX/root/etc/systemd/system/cockpit-borg-ausweichprobe.timer")" = "B deploy/systemd/cockpit-borg-ausweichprobe.timer" ] && [ "$(cat "$FIX/root/etc/systemd/system/cockpit-borg-ausweichprobe.service")" = "B deploy/systemd/cockpit-borg-ausweichprobe.service" ] && [ "$(cat "$FIX/root/etc/ssh/ssh_config.d/cockpit-borg-ziele.conf")" = "B deploy/ssh/cockpit-borg-ziele.conf" ]'
+check "Ausweichziel: fremde Drop-ins und ssh-Dateien unberührt" '[ "$(cat "$FIX/root/etc/systemd/system/borgmatic.service.d/nur-sichern-und-pruefen.conf")" = "FREMD nur-sichern-und-pruefen.conf" ] && [ "$(cat "$FIX/root/etc/ssh/ssh_config.d/50-cloud.conf")" = "FREMD 50-cloud.conf" ] && grep -qx "Include /etc/ssh/ssh_config.d/\*.conf" "$FIX/root/etc/ssh/ssh_config"'
+check "Ausweichziel: Probe-Timer aktiviert und gestartet" 'grep -qx "systemctl enable --now --quiet cockpit-borg-ausweichprobe.timer" "$FIX/calls.log"'
+check "Ausweichziel: Zustandsverzeichnis borg root 0750" '[ "$(stat -c "%U %a" "$FIX/root/var/lib/wireguard-ops-cockpit/borg")" = "root 750" ]'
+check "Ausweichziel: zz-Drop-in setzt nur ExecStart, genau auf cockpit-borg-action nacht" '[ "$(grep -vE "^[[:space:]]*(#|$)" "$HERE/../deploy/systemd/borgmatic-cockpit-ausweichziel.conf" | tr "\n" "|")" = "[Service]|ExecStart=|ExecStart=systemd-inhibit --who=\"borgmatic\" --what=\"sleep:shutdown\" --why=\"Prevent interrupting scheduled backup\" /usr/local/sbin/cockpit-borg-action nacht|" ]'
+check "Ausweichziel: ssh-Fristen nur für Lab0 und Box" '[ "$(grep -vE "^[[:space:]]*(#|$)" "$HERE/../deploy/ssh/cockpit-borg-ziele.conf" | tr -s " " | tr "\n" "|")" = "Match host 10.0.0.5,10.0.0.6| ConnectTimeout 15| ServerAliveInterval 30| ServerAliveCountMax 6|" ]'
+check "Ausweichziel: Timer monatlich am 7., gestreut, nachholend" 'grep -qx "OnCalendar=\*-\*-07 11:00" "$HERE/../deploy/systemd/cockpit-borg-ausweichprobe.timer" && grep -qx "RandomizedDelaySec=1h" "$HERE/../deploy/systemd/cockpit-borg-ausweichprobe.timer" && grep -qx "Persistent=true" "$HERE/../deploy/systemd/cockpit-borg-ausweichprobe.timer"'
 check "R2: Drop-in hat keine andere aktive Zeile (ändert nichts an borgmatic.service)" '[ "$(grep -vE "^[[:space:]]*(#|$)" "$HERE/../deploy/systemd/borgmatic-cockpit-borg-lock.conf" | tr "\n" "|")" = "[Service]|ExecStartPre=/usr/bin/flock /run/lock/cockpit-borg.lock /bin/true|" ]'
 
 # 2: install fails half-way (sudoers check after install) -> byte-exact rollback
@@ -233,12 +250,21 @@ check "Rückfall: kein state.json geschrieben" '[ ! -e "$FIX/root/var/lib/wiregu
 check "Rückfall: Datenordner des Dienstes bleibt 750" '[ "$(parent_mode)" = 750 ]'
 check "Rückfall: Drop-in wieder weg (lag vorher nicht da)" '[ ! -e "$FIX/root/etc/systemd/system/borgmatic.service.d/cockpit-borg-lock.conf" ]'
 check "Rückfall: fremdes Drop-in unberührt" '[ "$(cat "$FIX/root/etc/systemd/system/borgmatic.service.d/nach-gitlab-backup.conf")" = "FREMD nach-gitlab-backup.conf" ]'
+check "Rückfall: Hand-Drop-in nur-sichern-und-pruefen.conf unberührt" '[ "$(cat "$FIX/root/etc/systemd/system/borgmatic.service.d/nur-sichern-und-pruefen.conf")" = "FREMD nur-sichern-und-pruefen.conf" ]'
 check "Rückfall: Aktivierungslink des Runners weg, wenn seine Unit vorher fehlte" '[ -e "$FIX/root/etc/systemd/system/wireguard-ops-cockpit-runner.service" ] || [ ! -e "$FIX/root/etc/systemd/system/multi-user.target.wants/wireguard-ops-cockpit-runner.service" ]'
 
 # 3: the web build fails after the install -> files restored, web tag back on the old image
 fresh_host; : > "$FIX/fail-webbuild"; code=0; deploy "$B" now || code=$?
 check "Web-Bau scheitert: Exit ungleich 0, Dateien bytegenau zurück" '[ "$code" != 0 ] && [ "$(after_sums)" = "$(cat "$FIX/vorher.sums")" ]'
 check "Web-Bau scheitert: Abbild-Tag zurück auf das alte Abbild" 'grep -q "^docker image tag sha256:alt wireguard-ops-cockpit-web" "$FIX/calls.log" && grep -q "rollback complete" "$FIX/out.log"'
+
+# 3b: the probe timer did not exist before -> the rollback stops it and removes its enable link
+fresh_host; rm -f "$FIX/root/etc/systemd/system/cockpit-borg-ausweichprobe.timer"
+mkdir -p "$FIX/root/etc/systemd/system/timers.target.wants"
+ln -s /etc/systemd/system/cockpit-borg-ausweichprobe.timer "$FIX/root/etc/systemd/system/timers.target.wants/cockpit-borg-ausweichprobe.timer"
+(cd "$FIX/root" && find . -type f -exec sha256sum {} + | sort) > "$FIX/vorher.sums"
+: > "$FIX/fail-webbuild"; code=0; deploy "$B" now || code=$?
+check "Rückfall nach Timer-Aktivierung: Timer gestoppt, Aktivierungslink weg, Dateien bytegenau" '[ "$code" != 0 ] && grep -qx "systemctl enable --now --quiet cockpit-borg-ausweichprobe.timer" "$FIX/calls.log" && grep -qx "systemctl stop cockpit-borg-ausweichprobe.timer" "$FIX/calls.log" && [ ! -L "$FIX/root/etc/systemd/system/timers.target.wants/cockpit-borg-ausweichprobe.timer" ] && [ ! -e "$FIX/root/etc/systemd/system/cockpit-borg-ausweichprobe.timer" ] && [ "$(after_sums)" = "$(cat "$FIX/vorher.sums")" ] && grep -q "rollback complete" "$FIX/out.log"'
 
 # 4: build of B fails before anything is installed
 fresh_host; : > "$FIX/fail-build"; code=0; deploy "$B" now || code=$?
@@ -333,6 +359,15 @@ fresh_host; mkdir -p "$FIX/root/var/lib/wireguard-ops-runner/.config/opencode/to
 (cd "$FIX/root" && find . -type f -exec sha256sum {} + | sort) > "$FIX/vorher.sums"; code=0; deploy "$B" now || code=$?
 check "Altlast Runner-Home: Exit 71, Pfad genannt" '[ "$code" = 71 ] && grep -q "FAILED: opencode would load /var/lib/wireguard-ops-runner/.config/opencode/tools into every role" "$FIX/out.log"'
 check "Altlast Runner-Home: nichts angefasst, Stand A" '[ "$(after_sums)" = "$(cat "$FIX/vorher.sums")" ] && [ ! -s "$FIX/calls.log" ] && [ "$(git -C "$FIX/repo" rev-parse HEAD)" = "$A" ]'
+
+# 15b: /etc/ssh/ssh_config does not include ssh_config.d -> 72 before the checkout, nothing touched
+for variante in ohne-include ohne-datei; do
+  fresh_host
+  if [ "$variante" = ohne-include ]; then printf '%s\n' "# Include /etc/ssh/ssh_config.d/*.conf" "Host *" > "$FIX/root/etc/ssh/ssh_config"; else rm -f "$FIX/root/etc/ssh/ssh_config"; fi
+  : > "$FIX/calls.log"; (cd "$FIX/root" && find . -type f -exec sha256sum {} + | sort) > "$FIX/vorher.sums"; code=0; deploy "$B" now || code=$?
+  check "ssh_config $variante: Exit 72 mit Grund, vor dem Checkout" '[ "$code" = 72 ] && grep -q "does not load /etc/ssh/ssh_config.d/\*.conf" "$FIX/out.log" && ! grep -q "deploying " "$FIX/out.log" && [ "$(git -C "$FIX/repo" rev-parse HEAD)" = "$A" ]'
+  check "ssh_config $variante: nichts angefasst, kein Aufruf, keine Sicherung" '[ "$(after_sums)" = "$(cat "$FIX/vorher.sums")" ] && [ ! -s "$FIX/calls.log" ] && [ -z "$(ls -A "$FIX/root/var/lib/wireguard-ops-cockpit/self-update" 2>/dev/null | grep deploy-backup)" ]'
+done
 
 # 16-19: the AppArmor profile bwrap-userns-restrict (t_79e9f6d6)
 P=/etc/apparmor.d/bwrap-userns-restrict

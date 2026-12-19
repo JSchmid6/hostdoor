@@ -173,6 +173,69 @@ describe("parseBorgStatusReport", () => {
     expect(JSON.stringify(snapshot)).not.toContain("hunter2");
   });
 
+  // Ausweichziel Box (t_c0f49629): die neuen Schlüssel mit denselben strengen Mustern.
+  it("liest Ziel, letzten Versuch, Erreichbarkeit, Platz und Monatsprobe der Box", () => {
+    const snapshot = parseBorgStatusReport(
+      blockWith(
+        "last_run_end=2026-12-19T01:12:00+01:00",
+        "last_run_target=box",
+        "last_attempt_target=box",
+        "last_attempt_reason=ssh",
+        "lab0_reachable=no",
+        "box_reachable=yes",
+        "box_repo_bytes=437029150720",
+        "box_quota_bytes=966367641600",
+        "box_probe_end=2026-12-07T11:41:02+01:00",
+        "box_probe_result=ok",
+      ),
+    );
+    expect(snapshot?.lastRun.target).toBe("box");
+    expect(snapshot?.fallback).toEqual({
+      lastAttemptTarget: "box",
+      lastAttemptReason: "ssh",
+      lab0Reachable: "no",
+      boxReachable: "yes",
+      boxRepoBytes: 437029150720,
+      boxQuotaBytes: 966367641600,
+      boxProbeEnd: "2026-12-07T11:41:02+01:00",
+      boxProbeResult: "ok",
+      source: "nacht.env, ausweichprobe.env, rinfo der Box (cockpit-borg-action status)",
+    });
+  });
+
+  it("ein älterer Helfer ohne die Schlüssel: alles null, nichts erfunden", () => {
+    const snapshot = parseBorgStatusReport(VPS_BLOCK);
+    expect(snapshot?.lastRun.target).toBeNull();
+    expect(Object.entries(snapshot?.fallback ?? {}).filter(([key]) => key !== "source").every(([, value]) => value === null)).toBe(true);
+  });
+
+  it("verwirft fremde Werte und Fremdzeilen der neuen Schlüssel", () => {
+    const snapshot = parseBorgStatusReport(
+      blockWith(
+        "last_run_target=ssh://borg@10.0.0.5/media/RAID/backup_VServer/borg",
+        "last_attempt_target=Box",
+        "last_attempt_reason=ssh: connect to host 10.0.0.5 port 22: Connection timed out",
+        "lab0_reachable=ja",
+        "box_reachable=unknown",
+        "box_repo_bytes=1e12",
+        "box_quota_bytes=9999999999999999",
+        "box_probe_end=2026-12-07 11:41:02",
+        "box_probe_result=abweichend",
+        "box_secret=hunter2",
+      ),
+    );
+    expect(snapshot?.lastRun.target).toBeNull();
+    expect(snapshot?.fallback.lastAttemptTarget).toBeNull();
+    expect(snapshot?.fallback.lastAttemptReason).toBeNull();
+    expect(snapshot?.fallback.lab0Reachable).toBeNull();
+    expect(snapshot?.fallback.boxReachable).toBeNull();
+    expect(snapshot?.fallback.boxRepoBytes).toBeNull();
+    expect(snapshot?.fallback.boxQuotaBytes).toBeNull();
+    expect(snapshot?.fallback.boxProbeEnd).toBeNull();
+    expect(snapshot?.fallback.boxProbeResult).toBeNull();
+    expect(JSON.stringify(snapshot)).not.toMatch(/hunter2|10\.0\.0\.5|backup_VServer/);
+  });
+
   it("liest nur den letzten Block, wenn eine Ausgabe zwei enthält", () => {
     const snapshot = parseBorgStatusReport([VPS_BLOCK, blockWith("last_run_result=exit-code", "last_run_exit=1")].join("\n"));
     expect(snapshot?.lastRun.result).toBe("exit-code");

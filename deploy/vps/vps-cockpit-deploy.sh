@@ -20,10 +20,14 @@
 #     the table below — the complete set of root helpers the executor and the
 #     capability sandbox dispatch to, the sudoers file (visudo-checked), the four
 #     service units, the web unit, the host-run resume unit, the self-update unit template, self-update.env,
-#     the two drop-ins (API brokers, and the borg lock barrier in the package's
-#     borgmatic.service.d), and this script. Besides the table it writes only
+#     the drop-ins (API brokers, and in the package's borgmatic.service.d the borg lock
+#     barrier and the fallback target's ExecStart), the monthly probe of the fallback
+#     target (unit + timer, enabled), the ssh time limits for the borg targets in
+#     /etc/ssh/ssh_config.d (only when /etc/ssh/ssh_config includes that directory,
+#     else exit 72 before the checkout), and this script. Besides the table it writes only
 #     state.json (with the built web image id), the web image, the enable links of the web
-#     and runner units, the runner's system account (cockpit-runner, group
+#     and runner units, the enable link of the probe timer, the borg state directory
+#     /var/lib/wireguard-ops-cockpit/borg (root 0750, created once, never removed), the runner's system account (cockpit-runner, group
 #     cockpit-runner-client, no sudo; created once, never removed by a rollback) and a
 #     backup directory that it removes on success. Outside the file system it loads
 #     the table's AppArmor profile bwrap-userns-restrict into the kernel
@@ -62,6 +66,11 @@ readonly LIB="$ROOT/usr/local/lib/wireguard-ops-cockpit"
 readonly SBIN="$ROOT/usr/local/sbin"
 readonly UNITS="$ROOT/etc/systemd/system"
 readonly SUDOERS="$ROOT/etc/sudoers.d/cockpit-executor"
+readonly SSH_CONFIG="$ROOT/etc/ssh/ssh_config"
+readonly SSH_CONFIG_D="$ROOT/etc/ssh/ssh_config.d"
+# Zustand des Nachtbackups (nacht.env): angelegt hier, weil borgmatic.service ohne
+# CAP_DAC_OVERRIDE im Verzeichnis des Dienstnutzers (wgops, 0750) nichts anlegen kann.
+readonly BORG_STATE_DIR="$ROOT/var/lib/wireguard-ops-cockpit/borg"
 readonly STATE_DIR="$ROOT/var/lib/wireguard-ops-cockpit/self-update"
 readonly CONFIG="$ROOT/etc/wireguard-ops-cockpit/self-update.env"
 readonly WEB_URL=http://10.0.0.1:8080
@@ -113,6 +122,14 @@ readonly TABLE=(
   # Einzige, der hier etwas anfasst, ist diese Datei — andere Drop-ins
   # (nach-gitlab-backup.conf) bleiben liegen, und der Rückfall entfernt nur sie.
   "deploy/systemd/borgmatic-cockpit-borg-lock.conf|$UNITS/borgmatic.service.d/cockpit-borg-lock.conf|644"
+  # Ausweichziel Box (doc/setup/ausweichziel.md): ersetzt nur ExecStart des Nachtbackups
+  # durch `cockpit-borg-action nacht`; „zz-“ sortiert es nach dem Hand-Drop-in
+  # nur-sichern-und-pruefen.conf. Der Rückfall nimmt nur diese Datei weg.
+  "deploy/systemd/borgmatic-cockpit-ausweichziel.conf|$UNITS/borgmatic.service.d/zz-cockpit-ausweichziel.conf|644"
+  "deploy/systemd/cockpit-borg-ausweichprobe.service|$UNITS/cockpit-borg-ausweichprobe.service|644"
+  "deploy/systemd/cockpit-borg-ausweichprobe.timer|$UNITS/cockpit-borg-ausweichprobe.timer|644"
+  # Kurze Netzfristen für jedes ssh zu Lab0 und Box (vorher geprüft: ssh_config lädt das Verzeichnis).
+  "deploy/ssh/cockpit-borg-ziele.conf|$SSH_CONFIG_D/cockpit-borg-ziele.conf|644"
   "deploy/systemd/wireguard-ops-cockpit-agent.service|$UNITS/wireguard-ops-cockpit-agent.service|644"
   # The runner (opencode build) under its own identity, home and socket (card t_cb81637b).
   "deploy/systemd/wireguard-ops-cockpit-runner.service|$UNITS/wireguard-ops-cockpit-runner.service|644"
@@ -281,6 +298,17 @@ planted_config_preflight() { # planted_config_preflight <host root> <agent home>
 }
 # <<< planted-config-preflight
 
+# cockpit-borg-ziele.conf wirkt nur, wenn /etc/ssh/ssh_config das Verzeichnis lädt
+# (Ubuntu: `Include /etc/ssh/ssh_config.d/*.conf` ganz oben). Sonst hielte ein toter
+# Lab0 jeden Leser wieder minutenlang an der Repo-Sperre — fail closed vor dem Checkout.
+check_ssh_include() {
+  if grep -Eiq '^[[:space:]]*Include[[:space:]]+(/etc/ssh/)?ssh_config\.d/\*\.conf([[:space:]]|$)' "$SSH_CONFIG" 2>/dev/null; then
+    return 0
+  fi
+  log "FAILED: ${SSH_CONFIG#"$ROOT"} does not load ${SSH_CONFIG_D#"$ROOT"}/*.conf (Include line missing) — cockpit-borg-ziele.conf would not apply; add 'Include /etc/ssh/ssh_config.d/*.conf' at its top, then deploy again"
+  return 72
+}
+
 check_planted_config() {
   local report="" part home
   for home in /var/lib/wireguard-ops-agent /var/lib/wireguard-ops-runner; do
@@ -348,6 +376,9 @@ install_table() {
   "$SYSTEMCTL" enable --quiet wireguard-ops-cockpit-runner.service
   # Runs once per boot: continues host runs that stopped for a reboot step.
   "$SYSTEMCTL" enable --quiet wireguard-ops-cockpit-host-run-resume.service
+  # Monatsprobe des Ausweichziels: der Timer plant nur, er startet nichts jetzt.
+  "$SYSTEMCTL" enable --now --quiet cockpit-borg-ausweichprobe.timer
+  [ -d "$BORG_STATE_DIR" ] || install -d -m 0750 -o root -g root "$BORG_STATE_DIR"
   # The runner requires the unit to be active. Start it only when it is not: that is the
   # first install (or a boot where it failed) and happens BEFORE the new web image exists,
   # so it (re)creates the container from the image that is running now.
@@ -421,6 +452,10 @@ rollback() {
     if [ ! -e "$UNITS/wireguard-ops-cockpit-runner.service" ]; then
       rm -f -- "$UNITS/multi-user.target.wants/wireguard-ops-cockpit-runner.service" || step_failed=1
     fi
+    if [ ! -e "$UNITS/cockpit-borg-ausweichprobe.timer" ]; then
+      "$SYSTEMCTL" stop cockpit-borg-ausweichprobe.timer 2>/dev/null || true
+      rm -f -- "$UNITS/timers.target.wants/cockpit-borg-ausweichprobe.timer" || step_failed=1
+    fi
     "$SYSTEMCTL" daemon-reload || { log "rollback: daemon-reload FAILED"; step_failed=1; }
   fi
   if [ -n "$WEB_IMAGE" ]; then
@@ -447,6 +482,7 @@ rollback() {
 }
 # Before the checkout and the ERR trap: a refusal leaves the working tree the
 # services run from untouched and needs no rollback (no rebuild of the old stand).
+check_ssh_include || { code=$?; rm -rf -- "$BACKUP"; exit "$code"; }
 check_planted_config || { code=$?; rm -rf -- "$BACKUP"; exit "$code"; }
 trap rollback ERR
 

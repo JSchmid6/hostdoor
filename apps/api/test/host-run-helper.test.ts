@@ -169,6 +169,8 @@ beforeEach(() => {
     "echo '== DATEN (cockpit-borg-status/v1) =='",
     "echo \"last_run_end=$end\"",
     "echo \"last_run_result=${STUB_BORG_RESULT:-success}\"",
+    "[ -n \"$STUB_BORG_TARGET\" ] && echo \"last_run_target=$STUB_BORG_TARGET\"",
+    "exit 0",
   ].join("\n"));
   // The helper starts the snapshot tool with a clean environment: the stub
   // takes its directory from its own text and its failure switch from a file.
@@ -374,6 +376,38 @@ describe("cockpit-host-run: safety net", () => {
 
   // Rückweg statt letzter Lauf (Jochen 28.10.2026, t_30c9ea52): ein späterer
   // gescheiterter Lauf nimmt das junge erfolgreiche Archiv nicht weg.
+  // Ausweichziel (t_c0f49629): ein junges Archiv auf der Box ist ein Rückweg; das
+  // Ziel steht im Datensatz und im Protokoll, die Regel bleibt dieselbe.
+  it("counts a young backup on the fallback target box and names it in record and log", () => {
+    run(["start"], request(manifest()), { STUB_BORG_TARGET: "box", STUB_BORG_AGE_HOURS: "5" });
+    const { state, logTail } = status();
+    expect(state.status).toBe("success");
+    expect(state.borg.target).toBe("box");
+    expect(logTail).toMatch(/instance role vps; borg: last successful backup \S+ \(5 h ago; box, fallback target\)/);
+  });
+
+  it("an old backup on box is no return path (same 30 h rule)", () => {
+    run(["start"], request(manifest()), { STUB_BORG_TARGET: "box", STUB_BORG_AGE_HOURS: "31" });
+    const { state } = status();
+    expect(state.status).toBe("preflight_failed");
+    expect(state.borg.target).toBe("box");
+    expect(existsSync(path.join(dir, "step-one"))).toBe(false);
+  });
+
+  it("names lab0, and a target the helper does not know is unknown (older helper or foreign value)", () => {
+    run(["start"], request(manifest()), { STUB_BORG_TARGET: "lab0" });
+    expect(status().logTail).toContain("ago; lab0)");
+    expect(status().state.borg.target).toBe("lab0");
+  });
+
+  it("a foreign target value is unknown", () => {
+    run(["start"], request(manifest()), { STUB_BORG_TARGET: "10.0.0.5;evil" });
+    const { state, logTail } = status();
+    expect(state.borg.target).toBe("unknown");
+    expect(logTail).toContain("ago; target unknown)");
+    expect(logTail).not.toContain("evil");
+  });
+
   it("runs when a later borg run failed but the last successful backup is young", () => {
     run(["start"], request(manifest()), { STUB_BORG_RESULT: "exit-code", STUB_BORG_AGE_HOURS: "5" });
     const { state, logTail } = status();

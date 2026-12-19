@@ -37,6 +37,20 @@ export function returnPathAge(lastRunEnd, lastRunResult, nowMs = Date.now()) {
   return { ok: true, record };
 }
 
+// Wohin das jüngste erfolgreiche Backup ging (Ausweichziel, doc/setup/ausweichziel.md,
+// Karte t_c0f49629): Lab0 oder die Box-Platte, aus `last_run_target` von
+// `cockpit-borg-action status`. Die Regel oben zählt beide gleich — das frischeste
+// verfügbare Ziel (Jochen 17.12.2026); das Ziel steht nur im Datensatz und im Protokoll.
+export function returnPathTarget(value) {
+  return value === "lab0" || value === "box" ? value : "unknown";
+}
+
+export function returnPathTargetLabel(target) {
+  if (target === "box") return "box, fallback target";
+  if (target === "lab0") return "lab0";
+  return "target unknown";
+}
+
 // ── Ausnahmen vom Rückweg (Jochen 28.10.2026, Karte t_30c9ea52) ─────────────
 // Ohne jungen Rückweg dürfen genau zwei Arten Lauf trotzdem ohne Freigabe
 // starten, damit die Sperre sich nicht selbst festhält: (a) Notfall-Abschalten

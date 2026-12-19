@@ -159,6 +159,16 @@ Bare-metal Ubuntu VPS running:
   from a status file at most 24 h old; above that, or unreadable, it changes nothing and says „Braucht
   Jochen“, cards t_0ea98639, t_b6cbeb86); `sources add-large|connect|disconnect|restore` go to the operator. Which paths are
   backed up is readable without the config: `Command line:` in `borgmatic info --last 1`.
+- Fallback target box (`doc/setup/ausweichziel.md`, card t_c0f49629, Jochen 17.12.2026): the nightly
+  backup stays `borgmatic.service`, but the drop-in `zz-cockpit-ausweichziel.conf` makes its ExecStart
+  `cockpit-borg-action nacht` (only from that unit's cgroup): Lab0 probed with `borgmatic rinfo` (two
+  tries), then exactly the old `create check` to Lab0; otherwise `create --stats` only to the box's
+  append-only repo (the notkopie overrides, no check, `after_backup=[]`). No second run, no second
+  repository in `config.yaml`. `status` queries the repository of the last successful run
+  (`last_run_target`, from `/var/lib/wireguard-ops-cockpit/borg/nacht.env`); the 30 h return path counts
+  the freshest available target. A monthly `cockpit-borg-ausweichprobe.timer` checks and probes the box.
+  ssh to both targets has short limits (`/etc/ssh/ssh_config.d/cockpit-borg-ziele.conf`). The box quota
+  is `NOTKOPIE_QUOTA_BYTES` in the helper and `--storage-quota 900G` on the box's `authorized_keys` line.
 - Retention lives on Lab0, not here (`doc/setup/borg-retention.md`): the VPS key is
   append-only there and borgmatic here only creates and checks. Lab0's
   `cockpit-borg-retention.timer` prunes the `vmd61162-*` series by the retention set in the

@@ -460,7 +460,7 @@ describe("hostRunPlannerContract", () => {
     expect(contract).toContain("cockpit-host-run/v1");
     expect(contract).toContain("package updates, Docker, kernel updates with a reboot, GitLab upgrades in stages");
     expect(contract).toContain("\"reboot\":true");
-    expect(contract).toContain("the last successful borg backup must be at most 30 h old");
+    expect(contract).toContain("the last successful borg backup, to Lab0 or the fallback target on box, must be at most 30 h old");
     expect(contract).toContain("checks are mandatory");
   });
 
@@ -857,14 +857,18 @@ describe("host door: code from reviewed repositories", () => {
 // an unreadable state.
 describe("hostRunReturnPath", () => {
   const NOW = Date.parse("2026-12-16T08:00:00Z");
-  const view = (end: string | null, note: string | null = null) => ({
+  const view = (end: string | null, note: string | null = null, target: "lab0" | "box" | null = null) => ({
     state: "fresh" as const, measuring: false, measuredAt: null, ageSeconds: null, note,
     borg: {
       generatedAt: null, host: null, role: "vps" as const,
       timer: { unit: null, active: null, next: null, source: "" },
-      lastRun: { start: null, end, result: "exit-code", exitStatus: null, source: "" },
+      lastRun: { start: null, end, result: "exit-code", exitStatus: null, target, source: "" },
       check: { state: "unknown" as const, rc: null, at: null, unit: null, kind: null, source: "" },
       scheduledCheck: { state: "unknown" as const, at: null, source: "" },
+      fallback: {
+        lastAttemptTarget: target, lastAttemptReason: null, lab0Reachable: null, boxReachable: null,
+        boxRepoBytes: null, boxQuotaBytes: null, boxProbeEnd: null, boxProbeResult: null, source: "",
+      },
     },
   });
 
@@ -880,5 +884,24 @@ describe("hostRunReturnPath", () => {
     expect(hostRunReturnPath({ ...view(null), borg: null, state: "failed", note: "executor broker is not configured" }, NOW)).toMatchObject({ fresh: false, why: "the backup state is not readable (executor broker is not configured)" });
     expect(hostRunReturnPath(view(null), NOW)).toMatchObject({ fresh: false, why: "no successfully finished borg backup is known (no return path)" });
     expect(hostRunReturnPath(view("2026-12-16T06:00:00Z", "Messung mit Befund: exit 2"), NOW).fresh).toBe(false);
+  });
+
+  // Ausweichziel (t_c0f49629): das frischeste verfügbare Ziel zählt; die Regel
+  // bleibt dieselbe, das Ziel steht nur im Grund.
+  it("counts a young backup on the fallback target box and names the target", () => {
+    const box = hostRunReturnPath(view("2026-12-16T02:00:00Z", null, "box"), NOW);
+    expect(box).toEqual({ fresh: true, why: "last successful borg backup 2026-12-16T02:00:00Z (6 h ago; box, fallback target)" });
+    expect(hostRunReturnPath(view("2026-12-16T02:00:00Z", null, "lab0"), NOW).why).toBe("last successful borg backup 2026-12-16T02:00:00Z (6 h ago; lab0)");
+    expect(hostRunReturnPath(view("2026-12-16T02:00:00Z"), NOW).why).toBe("last successful borg backup 2026-12-16T02:00:00Z (6 h ago; target unknown)");
+  });
+
+  it("an old backup on box is no return path either (same 30 h rule)", () => {
+    const old = hostRunReturnPath(view("2026-12-15T01:00:00Z", null, "box"), NOW);
+    expect(old.fresh).toBe(false);
+    expect(old.why).toContain("31 h old (limit 30 h)");
+  });
+
+  it("a status with a finding (the target's repository unreachable) is never fresh, also on box", () => {
+    expect(hostRunReturnPath(view("2026-12-16T06:00:00Z", "Messung mit Befund: exit 2", "box"), NOW).fresh).toBe(false);
   });
 });

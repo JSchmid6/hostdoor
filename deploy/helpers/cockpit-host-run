@@ -91,7 +91,7 @@ import { spawn, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
 import { stateStepKinds, stepUninterruptible } from "./cockpit-state-steps.mjs";
-import { netException, returnPathAge } from "./cockpit-return-path.mjs";
+import { netException, returnPathAge, returnPathTarget, returnPathTargetLabel } from "./cockpit-return-path.mjs";
 
 const env = process.env;
 const STATE_ROOT = env.HOST_RUN_STATE_DIR || "/var/lib/wireguard-ops-cockpit/host-runs";
@@ -814,12 +814,16 @@ function dataLockHeld() {
 // durch). Ein späterer gescheiterter Lauf (last_run_result) nimmt diesen Rückweg
 // nicht weg — er steht im Protokoll, sperrt aber nicht (Jochen 28.10.2026).
 // Die Regel selbst (Alter, Grenze 30 h) steht in cockpit-return-path.mjs, dieselbe
-// Quelle, mit der die API schon beim Planen entscheidet.
+// Quelle, mit der die API schon beim Planen entscheidet. Das Ziel (Lab0 oder das
+// Ausweichziel Box, doc/setup/ausweichziel.md) steht nur im Datensatz und im Protokoll;
+// status endet mit 2, wenn das Repo dieses Ziels nicht erreichbar ist.
 function borgFresh() {
   const out = spawnSync(BORG_STATUS[0], BORG_STATUS.slice(1), { encoding: "utf8", timeout: 300000, maxBuffer: 4 * 1024 * 1024 });
   if (out.status !== 0) return { ok: false, why: `borg status failed (exit ${out.status})` };
   const value = (key) => (out.stdout.match(new RegExp(`^${key}=(.*)$`, "m"))?.[1] || "").trim();
-  return returnPathAge(value("last_run_end"), value("last_run_result"));
+  const age = returnPathAge(value("last_run_end"), value("last_run_result"));
+  if (age.record) age.record.target = returnPathTarget(value("last_run_target"));
+  return age;
 }
 
 function takeSnapshot(jobId, net) {
@@ -863,7 +867,7 @@ async function payload(jobId) {
         saveState(state);
         if (borg.ok) {
           const last = borg.record.lastRunResult && borg.record.lastRunResult !== "success" ? `; the last borg run did not succeed (${borg.record.lastRunResult})` : "";
-          log(`== instance role ${role.role}; borg: last successful backup ${borg.record.lastRunEnd} (${borg.record.ageHours} h ago)${last}`);
+          log(`== instance role ${role.role}; borg: last successful backup ${borg.record.lastRunEnd} (${borg.record.ageHours} h ago; ${returnPathTargetLabel(borg.record.target)})${last}`);
         } else {
           // Ohne Rückweg (Jochen 16.12.2026): eine der zwei festen Ausnahmen oder
           // die Freigabe des Operators für genau diesen Plan (operatorApproved im

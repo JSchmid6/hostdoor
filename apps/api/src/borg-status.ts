@@ -25,6 +25,11 @@ import { createHash } from "node:crypto";
  *     nur nach seiner konfigurierten Frequenz und überspringt ihn sonst, was in
  *     einer Anzeige wie ein grüner Zustand aussieht. Deshalb steht es hier
  *     getrennt und nie als "ok".
+ *
+ * Ausweichziel Box (doc/setup/ausweichziel.md): `lastRun.target` sagt, wohin der
+ * letzte erfolgreiche Lauf ging (Lab0 oder die Box-Platte), `fallback` den letzten
+ * Versuch, die Erreichbarkeit beider Ziele, Platz und Monatsprobe der Box — mit
+ * denselben strengen Mustern: feste Aufzählungen, Bytezahlen, ISO-Zeiten.
  */
 
 /** Markierungszeile, die der Helfer vor seinen Datenblock schreibt. */
@@ -36,6 +41,8 @@ export const BORG_UNIT_PREFIX = "cockpit-borg-";
 const FIELD_PATTERN = /^[a-z][a-z0-9_]{0,39}$/;
 const ISO_PATTERN = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:Z|[+-]\d{2}:\d{2})$/;
 const INTEGER_PATTERN = /^\d{1,6}$/;
+/** Bytezahlen (Repo-Größe, Quote): bis 15 Ziffern, also unter 1 PB und sicher als Zahl. */
+const BYTES_PATTERN = /^\d{1,15}$/;
 const UNIT_PATTERN = /^[a-zA-Z0-9@._-]{1,120}$/;
 const HOST_PATTERN = /^[a-zA-Z0-9._-]{1,120}$/;
 const RESULT_PATTERN = /^[a-z][a-z-]{0,19}$/;
@@ -44,6 +51,9 @@ const MAX_FIELD_CHARS = 120;
 export type BorgCheckState = "ok" | "failed" | "running" | "skipped" | "unknown";
 export type BorgMaintenanceKind = "check" | "repair";
 export type BorgRole = "vps" | "kiste";
+export type BorgTarget = "lab0" | "box";
+export type BorgTargetReachable = "yes" | "no" | "busy";
+export type BorgFallbackReason = "timeout" | "ssh" | "repo" | "andere" | "none";
 
 export interface BorgTimerState {
   unit: string | null;
@@ -57,6 +67,21 @@ export interface BorgLastRunState {
   end: string | null;
   result: string | null;
   exitStatus: number | null;
+  /** Ziel des letzten erfolgreichen Laufs (null: unbekannt oder älterer Helfer). */
+  target: BorgTarget | null;
+  source: string;
+}
+
+export interface BorgFallbackView {
+  /** Ziel und Grund des letzten Versuchs (Grund: feste Klasse, nie Rohausgabe). */
+  lastAttemptTarget: BorgTarget | null;
+  lastAttemptReason: BorgFallbackReason | null;
+  lab0Reachable: BorgTargetReachable | null;
+  boxReachable: BorgTargetReachable | null;
+  boxRepoBytes: number | null;
+  boxQuotaBytes: number | null;
+  boxProbeEnd: string | null;
+  boxProbeResult: "ok" | "failed" | "none" | null;
   source: string;
 }
 
@@ -83,6 +108,7 @@ export interface BorgSnapshot {
   lastRun: BorgLastRunState;
   check: BorgCheckStateView;
   scheduledCheck: BorgScheduledCheckView;
+  fallback: BorgFallbackView;
 }
 
 export type BorgViewState = "unknown" | "measuring" | "fresh" | "stale" | "failed";
@@ -104,6 +130,10 @@ const SOURCE_TIMER = "systemctl list-timers <timer> --output=json";
 const SOURCE_LAST_RUN = "journalctl -u borgmatic + systemctl show borgmatic.service";
 const SOURCE_JOURNAL_CHECK = "journalctl -u borgmatic (Konsistenzprüfung)";
 const SOURCE_NO_REPORT = "kein Datenblock in der Helfer-Ausgabe";
+const SOURCE_FALLBACK = "nacht.env, ausweichprobe.env, rinfo der Box (cockpit-borg-action status)";
+
+const TARGETS = ["lab0", "box"] as const;
+const REACHABLE = ["yes", "no", "busy"] as const;
 
 /** Der Bericht ist eine Zeilenliste; alles Unbekannte wird fallengelassen. */
 function readFields(body: string): Map<string, string> {
@@ -144,6 +174,16 @@ export function parseBorgStatusReport(text: string): BorgSnapshot | null {
     if (value === undefined || !INTEGER_PATTERN.test(value)) return null;
     const parsed = Number(value);
     return Number.isSafeInteger(parsed) ? parsed : null;
+  };
+  const bytes = (key: string): number | null => {
+    const value = fields.get(key);
+    if (value === undefined || !BYTES_PATTERN.test(value)) return null;
+    const parsed = Number(value);
+    return Number.isSafeInteger(parsed) ? parsed : null;
+  };
+  const oneOf = <T extends string>(key: string, allowed: readonly T[]): T | null => {
+    const value = fields.get(key);
+    return value !== undefined && (allowed as readonly string[]).includes(value) ? (value as T) : null;
   };
   const unitName = (key: string): string | null => {
     const value = fields.get(key);
@@ -207,10 +247,22 @@ export function parseBorgStatusReport(text: string): BorgSnapshot | null {
       end: iso("last_run_end"),
       result: lastRunResult !== undefined && RESULT_PATTERN.test(lastRunResult) ? lastRunResult : null,
       exitStatus: integer("last_run_exit"),
+      target: oneOf("last_run_target", TARGETS),
       source: SOURCE_LAST_RUN,
     },
     check,
     scheduledCheck,
+    fallback: {
+      lastAttemptTarget: oneOf("last_attempt_target", TARGETS),
+      lastAttemptReason: oneOf("last_attempt_reason", ["timeout", "ssh", "repo", "andere", "none"] as const),
+      lab0Reachable: oneOf("lab0_reachable", REACHABLE),
+      boxReachable: oneOf("box_reachable", REACHABLE),
+      boxRepoBytes: bytes("box_repo_bytes"),
+      boxQuotaBytes: bytes("box_quota_bytes"),
+      boxProbeEnd: iso("box_probe_end"),
+      boxProbeResult: oneOf("box_probe_result", ["ok", "failed", "none"] as const),
+      source: SOURCE_FALLBACK,
+    },
   };
 }
 
