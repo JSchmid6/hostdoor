@@ -58,7 +58,8 @@ describe("syntax test: what passes and what fails", () => {
 
   it("names a shell error with its step and line", async () => {
     const result = await checkHostRunSyntax(manifest([{ name: "ok", run: "true" }, { name: "broken if", run: "echo a\nif true; then\necho b\n" }]));
-    expect(result.errors).toEqual([{ where: "S2 (broken if)", tool: "bash", line: 4, message: "syntax error: unexpected end of file" }]);
+    // Der Wortlaut hängt von der bash-Version ab (neuere nennen zusätzlich das offene `if`); Schritt, Werkzeug, Zeile und Kern sind fest.
+    expect(result.errors).toEqual([{ where: "S2 (broken if)", tool: "bash", line: 4, message: expect.stringContaining("syntax error: unexpected end of file") }]);
   });
 
   it("finds broken Python in a here-document and in a check", async () => {
