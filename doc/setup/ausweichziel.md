@@ -143,10 +143,13 @@ verändert.
 
 * Konstante `NOTKOPIE_QUOTA_BYTES=966367641600` (900 GiB) in `deploy/helpers/cockpit-borg-action`,
   im DATEN-Block `box_quota_bytes`.
-* Harte Grenze auf der Box: `--storage-quota 900G` an der `authorized_keys`-Zeile des Nutzers
-  `notkopie` (`borg serve --append-only --storage-quota 900G --restrict-to-repository …`). borg weist
-  Schreiben darüber sauber ab, das Repo bleibt heil. **Nicht Teil dieses PRs:** über die Tür der Box
-  (Freigabelink), danach beide Stellen gleich halten.
+* Harte Grenze auf der Box: `--storage-quota 966367641600` an der `authorized_keys`-Zeile des Nutzers
+  `notkopie` (`borg serve --append-only --storage-quota 966367641600 --restrict-to-repository …`). borg
+  weist Schreiben darüber sauber ab, das Repo bleibt heil. Gesetzt über die Tür der Box (Freigabelink,
+  Karte t_c0f49629); beide Stellen gleich halten.
+* **Falle Einheit:** borg liest Größen dezimal (`parse_file_size`: `G` = 10⁹). `--storage-quota 900G`
+  wären nur 838 GiB, das Cockpit meldet aber 900 GiB als Quote. Darum an der Box immer die genaue
+  Bytezahl der Konstante eintragen, nie eine Größe mit Suffix.
 
 Keine feste Warnschwelle im Skript: jede Ausweichmeldung nennt belegt/Quote und den Zuwachs, James
 urteilt (Meldungen: hermes-scripts, eigene Karte).
@@ -197,7 +200,7 @@ self.update ruft das **installierte** Deploy-Skript auf. Der erste self.update a
 installiert also Helfer und neues Deploy-Skript, aber noch nicht Drop-in, ssh-Datei, Units und
 Zustandsverzeichnis — das ist ungefährlich (ohne Drop-in ruft niemand `nacht`, `status` zählt wie
 bisher Lab0). Ein zweiter self.update (derselbe oder ein späterer Stand) lässt das neue Skript laufen
-und installiert den Rest. Danach `--storage-quota 900G` auf der Box (oben).
+und installiert den Rest. Danach `--storage-quota 966367641600` auf der Box (oben).
 
 ## Grenzen (ehrlich, E10)
 
