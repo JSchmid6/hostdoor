@@ -169,7 +169,8 @@ Lab0 rollt über die Tabelle von Schritt 8 seines Deploy-Skripts
 ```bash
 install -m 755 -o root -g root "$COCKPIT_DIR/deploy/helpers/cockpit-borg-retention" /usr/local/sbin/cockpit-borg-retention
 install -m 755 -o root -g root "$COCKPIT_DIR/deploy/helpers/cockpit-borg-retention.mjs" /usr/local/lib/wireguard-ops-cockpit/cockpit-borg-retention.mjs
-install -m 644 -o root -g root "$COCKPIT_DIR/deploy/helpers/cockpit-borg-retention-rules.mjs" /usr/local/lib/wireguard-ops-cockpit/cockpit-borg-retention-rules.mjs
+# cockpit-borg-retention-rules.mjs (644) kommt seit Karte t_51bf42a2 über das Muster für die
+# Module der Helfer (jedes nicht ausführbare deploy/helpers/*.mjs), für alle Rollen.
 install -m 644 "$COCKPIT_DIR/deploy/systemd/cockpit-borg-retention.service" /etc/systemd/system/cockpit-borg-retention.service
 install -m 644 "$COCKPIT_DIR/deploy/systemd/cockpit-borg-retention.timer" /etc/systemd/system/cockpit-borg-retention.timer
 install -d -m 0755 -o root -g root /etc/cockpit-borg-retention

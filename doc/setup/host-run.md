@@ -720,7 +720,10 @@ Ausrollen des Backup-Riegels (16.12.2026): Der Helfer importiert seit diesem Sta
 (Helfer unverändert), der zweite den Helfer. Reihenfolge je Instanz: self.update auf den ersten
 Commit, dann self.update auf den Merge. Ein self.update direkt auf den Merge installiert den neuen
 Helfer ohne Modul (`ERR_MODULE_NOT_FOUND`, kein Lauf startet), bis ein weiterer self.update das
-neue Skript laufen lässt.
+neue Skript laufen lässt. Seit Karte t_51bf42a2 installieren beide Deploy-Skripte die Module der
+Helfer per Muster (jedes nicht ausführbare `deploy/helpers/*.mjs`, 644): Ist ein Stand mit diesem
+Muster installiert, kommt ein neues Modul im selben self.update wie sein Importeur mit, und der
+Prüfer sieht beide zusammen (`doc/setup/self-update.md`, „Deploy-script integration“).
 
 **lab0**: Lab0 ist das borg-**Ziel**, kein borg-Client, und hat keinen Hoster — borg-Frische und
 Maschinen-Snapshot passen dort nicht (Lauf 98a12e31 vom 16.10.2026 scheiterte genau daran:

@@ -17,7 +17,9 @@
 #           focusAreas (where the new code touches the guarantees G1-G10; they
 #           steer the independent reviewer and never stop a job themselves)
 #           and a bounded excerpt (per-file diff sections, focus areas
-#           first; `truncated`, partial/omitted files named). The
+#           first; `truncated`, partial/omitted files named), plus `context`:
+#           every unchanged file an added import line reaches, whole at <sha>
+#           (`contextSha256`). The
 #           classification lives here on purpose: the running (old) code
 #           judges the new code, never the other way round.
 #
@@ -93,6 +95,7 @@ import fcntl
 import hashlib
 import json
 import os
+import posixpath
 import re
 import stat
 import subprocess
@@ -132,9 +135,6 @@ TEST_PATH_RE = re.compile(r"(?:^|/)tests?/|\.(?:test|spec)\.[A-Za-z0-9]+$")
 HOST_DOOR_FILES = (
     "apps/api/src/host-run.ts",
     "deploy/helpers/cockpit-host-run",
-    "deploy/helpers/cockpit-borg-retention-rules.mjs",
-    "deploy/helpers/cockpit-state-steps.mjs",
-    "deploy/helpers/cockpit-return-path.mjs",
     "deploy/systemd/wireguard-ops-cockpit-host-run-resume.service",
     # The net per instance role: Lab0's host snapshot and the deploy-installed roles.
     "deploy/helpers/cockpit-host-snapshot",
@@ -142,6 +142,11 @@ HOST_DOOR_FILES = (
     "deploy/vps/instance-role.env",
     "deploy/box/instance-role.env",
 )
+# The helpers' modules (retention bounds, state steps, return path, ...): every
+# deploy/helpers/*.mjs. The deploy scripts install the non-executable ones by
+# this pattern, so a new module arrives with the update that imports it.
+HELPER_MODULE_RE = re.compile(r"^deploy/helpers/[^/]+\.mjs$")
+HELPER_MODULES_GLOB = "deploy/helpers/*.mjs"
 # File-level focus: (kind, guarantees, reason, matcher).
 FILE_AREAS = (
     ("approval-and-auth", ("G1", "G6"), "sign-in, bearer-token scopes, the approval route, configuration and secrets",
@@ -161,7 +166,7 @@ FILE_AREAS = (
          "deploy/systemd/wireguard-ops-cockpit-runner.service",
          "deploy/systemd/wireguard-ops-cockpit-api-brokers.conf")),
     ("host-door", ("G2", "G5", "G6", "G9", "G10"), "the general door host.run: lock check, doorkeeper, risk bolt, safety net, log redaction",
-     lambda path: path in HOST_DOOR_FILES),
+     lambda path: path in HOST_DOOR_FILES or bool(HELPER_MODULE_RE.match(path))),
     ("capability-sandbox", ("G5",), "dynamic capability sandbox and protected paths",
      lambda path: path in ("deploy/helpers/cockpit-capability-action", "apps/api/src/capability-manifest.ts")),
     ("root-helpers", ("G4", "G5"), "root helpers, systemd units, sudoers sources and the root-run deploy scripts",
@@ -177,6 +182,21 @@ FILES_LIMIT = 2000
 STAT_LIMIT = 20_000
 PACKAGES_LIMIT = 100
 REGISTRY_HOST = "registry.npmjs.org"
+# Context of new import edges (card t_51bf42a2, PR #140): a file the update does
+# not change is not in the diff, so an added `import`/`require`/`source` line of
+# changed code reached code the reviewer never saw ("UNVERIFIABLE: the return-path
+# rule now lives in a file that is not in the review material"). Such a file goes
+# along whole, read with `git show <sha>:<path>` (the commit the diff hash binds),
+# with its install lines. Only new edges: the whole import closure of app.ts alone
+# would be ~400 KB. Importers are code under deploy/, apps/*/src and packages/*/src,
+# not tests or documentation.
+CONTEXT_SCOPE_RE = re.compile(r"^(?:deploy/|apps/[^/]+/src/|packages/[^/]+/src/)")
+CONTEXT_NOT_CODE_RE = re.compile(r"\.(?:md|markdown|json|ya?ml|txt|conf|env|service|timer|socket|path)$")
+IMPORT_RE = re.compile(r"""(?:\bfrom\s*|\bimport\s*\(?\s*|\brequire\s*\(\s*)['"](\.{1,2}/[^'"\s]+)['"]""")
+SOURCE_RE = re.compile(r"""^\s*(?:source|\.)\s+["']?(?:\$\{?[A-Za-z_][A-Za-z0-9_]*\}?/)?([A-Za-z0-9_.-][A-Za-z0-9_./-]*)["']?""")
+CONTEXT_DEPLOY_SCRIPTS = ("deploy/vps/vps-cockpit-deploy.sh", "deploy/lab0/homeserver-cockpit-deploy.sh")
+CONTEXT_LIMIT = 200_000
+CONTEXT_INSTALL_LINES = 10
 # Every knob that could change the bytes of the same diff between the review
 # and the deploy is pinned; both runs go through diff_args().
 DIFF_OPTIONS = ("--no-color", "--no-ext-diff", "--no-textconv", "--no-renames", "--no-relative", "--full-index",
@@ -716,6 +736,80 @@ def lockfile_packages(sections):
     return risky + plain
 
 
+def resolve_import(importer, spec, tree):
+    """The repository file a relative import names (TypeScript imports name .js)."""
+    target = posixpath.normpath(posixpath.join(posixpath.dirname(importer), spec))
+    candidates = [target[:-3] + ".ts", target] if target.endswith(".js") else [target]
+    if not posixpath.splitext(target)[1]:
+        candidates += [target + ext for ext in (".ts", ".mjs", ".js", "/index.ts", "/index.mjs", "/index.js")]
+    return next((candidate for candidate in candidates if candidate in tree), None)
+
+
+def new_imports(path, added, first_line, tree):
+    """Files the added lines of one changed code file import (JS/TS) or source (shell)."""
+    found = [resolve_import(path, match.group(1), tree) for match in IMPORT_RE.finditer("\n".join(added))]
+    if first_line.startswith("#!") and re.search(r"\b(?:ba)?sh\b", first_line):
+        for line in added:
+            match = SOURCE_RE.match(line)
+            if match:
+                found.append(posixpath.join(posixpath.dirname(path), posixpath.basename(match.group(1))))
+    return [target for target in found if target and target in tree]
+
+
+def install_lines(sha, path):
+    """Where the deploy scripts at sha install a context file (by name or by the module pattern)."""
+    names = [posixpath.basename(path)] + ([HELPER_MODULES_GLOB] if HELPER_MODULE_RE.match(path) else [])
+    lines = []
+    for script in CONTEXT_DEPLOY_SCRIPTS:
+        for number, line in enumerate(file_at(sha, script).split("\n"), 1):
+            if any(name in line for name in names):
+                lines.append("%s:%d: %s" % (script, number, line.strip()))
+    return lines[:CONTEXT_INSTALL_LINES]
+
+
+def import_context(sections, changed, sha):
+    """Unchanged files that added import lines of changed code reach, whole, at sha.
+    contextSha256: sha256 over path NUL text NUL of every item, in order (a left-out
+    item has no text and counts as empty)."""
+    listed = run_bytes([GIT, "-C", REPO_DIR, "ls-tree", "-r", "-z", "--name-only", sha], "diff")
+    if listed.returncode != 0:
+        raise Failure(67, "diff", "git ls-tree %s failed" % sha[:12])
+    tree = set(item.decode("utf-8", "replace") for item in listed.stdout.split(b"\0") if item)
+    touched = {path for _, path in changed}
+    items, by_path = [], {}
+    for section in sections:
+        path = section["path"]
+        if not CONTEXT_SCOPE_RE.match(path) or CONTEXT_NOT_CODE_RE.search(path) or TEST_PATH_RE.search(path):
+            continue
+        added = [text for hunk in section["hunks"] for _, text in hunk["added"]]
+        # The shebang decides whether `source`/`.` lines are shell.
+        first = file_at(sha, path).split("\n", 1)[0] if any(SOURCE_RE.match(text) for text in added) else ""
+        for target in new_imports(path, added, first, tree):
+            if target in touched or target == path:
+                continue
+            if target in by_path:
+                if path not in by_path[target]["importedBy"]:
+                    by_path[target]["importedBy"].append(path)
+                continue
+            by_path[target] = {"path": target, "importedBy": [path]}
+            items.append(by_path[target])
+    digest = hashlib.sha256()
+    used = 0
+    for item in items[:FILES_LIMIT]:
+        text = file_at(sha, item["path"])
+        size = len(text.encode("utf-8"))
+        item["installedBy"] = install_lines(sha, item["path"])
+        item["bytes"] = size
+        if used + size <= CONTEXT_LIMIT:
+            item["text"] = text
+            used += size
+        else:
+            # Never cut: named, so the review says it did not see it.
+            item["text"] = None
+        digest.update(item["path"].encode("utf-8") + b"\0" + (item["text"] or "").encode("utf-8") + b"\0")
+    return items[:FILES_LIMIT], digest.hexdigest(), used
+
+
 def review_report(base, sha, raw):
     text = raw.decode("utf-8", "replace")
     sections = split_sections(text)
@@ -773,6 +867,7 @@ def review_report(base, sha, raw):
             else:
                 omitted.append(section["path"])
     stat = run_bytes(diff_args("--stat=160,100", base, sha, "--"), "diff")
+    context, context_sha256, context_bytes = import_context(sections, changed, sha)
     return {
         "base": base,
         "sha": sha,
@@ -789,6 +884,11 @@ def review_report(base, sha, raw):
         "truncated": truncated,
         "partialFiles": partial,
         "omittedFiles": omitted[:FILES_LIMIT],
+        # Unchanged files that new import lines reach: {path, importedBy,
+        # installedBy, bytes, text (null: too large, never cut)}.
+        "context": context,
+        "contextSha256": context_sha256,
+        "contextBytes": context_bytes,
     }
 
 
