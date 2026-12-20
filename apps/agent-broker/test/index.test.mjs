@@ -348,7 +348,7 @@ test("the deploys refuse the same leftover config as the broker before they inst
   assert.deepEqual(list("PLANTED_GLOBAL_NAMES"), globalConfigNames);
   const vpsScript = fs.readFileSync(new URL("deploy/vps/vps-cockpit-deploy.sh", repo), "utf8");
   // VPS: before the ERR trap and the checkout, so a refusal needs no rollback (N1 of t_dc170a06).
-  assert.match(vpsScript, /\ncheck_planted_config \|\| \{ code=\$\?; rm -rf -- "\$BACKUP"; exit "\$code"; \}\ntrap rollback ERR\n(?:.*\n){0,2}git checkout -q -B main "\$REPO_COMMIT"\ninstall_runtime\nbuild\nsave_targets\n/);
+  assert.match(vpsScript, /\ncheck_planted_config \|\| \{ code=\$\?; rm -rf -- "\$BACKUP"; exit "\$code"; \}\ntrap rollback ERR\n(?:.*\n){0,2}git checkout -q -B main "\$REPO_COMMIT"\ninstall_runtime\nbuild\nhelper_modules\nsave_targets\n/);
   // Both broker homes: the plan roles' and the runner's (card t_2a2d8e5b).
   assert.match(vpsScript, /for home in \/var\/lib\/wireguard-ops-agent \/var\/lib\/wireguard-ops-runner; do\n\s+part="\$\(planted_config_preflight "\$ROOT" "\$home"\)"/);
   const lab0Script = fs.readFileSync(new URL("deploy/lab0/homeserver-cockpit-deploy.sh", repo), "utf8");
