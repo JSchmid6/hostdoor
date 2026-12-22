@@ -26,7 +26,9 @@
 #     /etc/ssh/ssh_config.d (only when /etc/ssh/ssh_config includes that directory,
 #     else exit 72 before the checkout), and this script; plus every helper module
 #     the commit carries (each non-executable deploy/helpers/*.mjs, 644, by pattern:
-#     a new module arrives with the update that imports it, card t_51bf42a2).
+#     a new module arrives with the update that imports it, card t_51bf42a2; a module
+#     whose target is a table target stops the deploy with 73 before anything is
+#     installed, finding B1, card t_c3cec8d8).
 #     Besides the table and the modules it writes only
 #     state.json (with the built web image id), the web image, the enable links of the web
 #     and runner units, the enable link of the probe timer, the borg state directory
@@ -171,11 +173,24 @@ readonly TABLE=(
 # by name: the old stand runs this script for the new one, and a fixed list made
 # PR #140 need two self-updates (its new module was not installed by the first).
 FOOTPRINT=("${TABLE[@]}")
+# A module whose target is already a table target (finding B1, card t_c3cec8d8):
+# deploy/helpers/cockpit-host-run.mjs would land on $LIB/cockpit-host-run.mjs, the
+# door's root helper that sudo runs through node, and replace it with bytes that
+# are no change of deploy/helpers/cockpit-host-run. The deploy stops with 73
+# before anything is saved or installed; the ERR trap returns to the old commit.
 helper_modules() { # libraries the helpers import: every non-executable deploy/helpers/*.mjs
-  local source
+  local source target entry taken
   for source in deploy/helpers/*.mjs; do
     [ -f "$source" ] && [ ! -x "$source" ] || continue
-    FOOTPRINT+=("$source|$LIB/$(basename "$source")|644")
+    target="$LIB/$(basename "$source")"
+    for entry in "${TABLE[@]}"; do
+      taken="${entry#*|}"; taken="${taken%|*}"
+      if [ "$taken" = "$target" ]; then
+        log "helper module $source would overwrite $target, installed from ${entry%%|*}; nothing installed"
+        return 73
+      fi
+    done
+    FOOTPRINT+=("$source|$target|644")
   done
 }
 

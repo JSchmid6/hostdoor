@@ -685,6 +685,21 @@ if [ -n "$(git -C "$COCKPIT_DIR" status --porcelain)" ]; then
 fi
 git -C "$COCKPIT_DIR" fetch --quiet origin
 git -C "$COCKPIT_DIR" -c advice.detachedHead=false checkout --quiet --detach "$REPO_COMMIT"
+# Module der Helfer (Schritt 8, per Muster) dürfen kein Ziel überschreiben, das
+# dieses Skript fest belegt (Befund B1, Karte t_c3cec8d8): ein Modul
+# deploy/helpers/cockpit-host-run.mjs ersetzte sonst den Root-Helfer der Tür, den
+# sudo über node startet, mit Bytes, die keine Änderung von
+# deploy/helpers/cockpit-host-run sind. Geprüft vor jeder Installation; die Liste
+# hält deploy-helper-imports.test.ts gegen die install-Zeilen von Schritt 8 aktuell.
+LIB_FIXED_TARGETS=(cockpit-capability-action.mjs cockpit-self-update-run cockpit-self-update-snapshot
+  homeserver-cockpit-deploy.sh cockpit-host-run.mjs cockpit-host-snapshot cockpit-borg-retention.mjs)
+for f in "$COCKPIT_DIR"/deploy/helpers/*.mjs; do
+  [ -f "$f" ] && [ ! -x "$f" ] || continue
+  for name in "${LIB_FIXED_TARGETS[@]}"; do
+    [ "$(basename "$f")" != "$name" ] \
+      || die "Modul deploy/helpers/$name würde /usr/local/lib/wireguard-ops-cockpit/$name überschreiben, das dieses Skript fest installiert — nichts installiert."
+  done
+done
 export PATH="$NODE_DIR/bin:$PATH"
 (cd "$COCKPIT_DIR" && npm ci --no-audit --no-fund) \
   || die "npm ci fehlgeschlagen (bei better-sqlite3-Kompilierfehlern: build-essential nachinstallieren)."

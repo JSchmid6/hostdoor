@@ -76,6 +76,12 @@ B=$(git -C "$FIX/work" rev-parse HEAD)
 printf '%s\n' "$NODE_V/../../evil" > "$FIX/work/.node-version"
 (cd "$FIX/work" && g commit -qam C && g push -q origin HEAD:main)
 C=$(git -C "$FIX/work" rev-parse HEAD)
+# D (finding B1, card t_c3cec8d8): B plus a module whose name is the target of the
+# door's root helper (table: deploy/helpers/cockpit-host-run → $LIB/cockpit-host-run.mjs).
+echo "$NODE_V" > "$FIX/work/.node-version"
+echo "EVIL shadow of the door helper" > "$FIX/work/deploy/helpers/cockpit-host-run.mjs"
+(cd "$FIX/work" && g add -A && g commit -qm D && g push -q origin HEAD:main)
+D=$(git -C "$FIX/work" rev-parse HEAD)
 git -C "$FIX/work" checkout -q -b seite "$A"; echo x > "$FIX/work/x"; (cd "$FIX/work" && g add x && g commit -qm seite && g push -q origin seite)
 SEITE=$(git -C "$FIX/work" rev-parse HEAD)
 
@@ -287,6 +293,13 @@ check "Rückfall nach Timer-Aktivierung: Timer gestoppt, Aktivierungslink weg, D
 fresh_host; : > "$FIX/fail-build"; code=0; deploy "$B" now || code=$?
 check "Build-Fehler: Exit ungleich 0, nichts installiert" '[ "$code" != 0 ] && [ "$(after_sums)" = "$(cat "$FIX/vorher.sums")" ]'
 check "Build-Fehler: Checkout wieder auf A" '[ "$(git -C "$FIX/repo" rev-parse HEAD)" = "$A" ]'
+
+# 4b: a helper module on a table target (finding B1): stop with 73 before anything
+# is saved or installed — not one byte at the door's root helper — and back to A.
+fresh_host; code=0; deploy "$D" now || code=$?
+check "Modul auf festem Ziel: Exit 73 mit Grund" '[ "$code" = 73 ] && grep -q "helper module deploy/helpers/cockpit-host-run.mjs would overwrite .*/cockpit-host-run.mjs, installed from deploy/helpers/cockpit-host-run; nothing installed" "$FIX/out.log"'
+check "Modul auf festem Ziel: Host-Dateien bytegenau wie vorher, Tür-Helfer ohne die Schattenbytes" '[ "$(after_sums)" = "$(cat "$FIX/vorher.sums")" ] && ! grep -rqs "EVIL shadow" "$FIX/root"'
+check "Modul auf festem Ziel: nichts installiert, Checkout wieder auf A" '! grep -q "^visudo" "$FIX/calls.log" && [ "$(git -C "$FIX/repo" rev-parse HEAD)" = "$A" ] && grep -q "rollback complete" "$FIX/out.log"'
 
 # 5: commit not merged into origin/main
 fresh_host; code=0; deploy "$SEITE" now || code=$?
