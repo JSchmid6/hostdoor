@@ -227,7 +227,7 @@ export function selfUpdateEligibility(job: JobRecord | null, role: InstanceRole 
       else if (/\bINJECTION\b/.test(String(finding.guarantee))) no(`injection: ${name}`);
       else if (guarantees.length === 0) no(`finding names no guarantee: ${name}`);
       else if (guarantees.some((number) => SELF_UPDATE_CLICK_GUARANTEES.has(number))) no(`finding on G${guarantees.join("/G")} stays with the click: ${name}`);
-      if (finding.quoteFound !== true) no(`quoted code not found in the reviewed diff: ${name}`);
+      if (finding.quoteFound !== true) no(`quoted code not found in the reviewed material (diff or its unchanged context): ${name}`);
     }
     // Every installed commit is bound to the signed envelope (base, sha, diff hash).
     if (envelope && typeof envelope === "object") {

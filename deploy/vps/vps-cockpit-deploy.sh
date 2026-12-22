@@ -24,7 +24,12 @@
 #     barrier and the fallback target's ExecStart), the monthly probe of the fallback
 #     target (unit + timer, enabled), the ssh time limits for the borg targets in
 #     /etc/ssh/ssh_config.d (only when /etc/ssh/ssh_config includes that directory,
-#     else exit 72 before the checkout), and this script. Besides the table it writes only
+#     else exit 72 before the checkout), and this script; plus every helper module
+#     the commit carries (each non-executable deploy/helpers/*.mjs, 644, by pattern:
+#     a new module arrives with the update that imports it, card t_51bf42a2; a module
+#     whose target is a table target stops the deploy with 73 before anything is
+#     installed, finding B1, card t_c3cec8d8).
+#     Besides the table and the modules it writes only
 #     state.json (with the built web image id), the web image, the enable links of the web
 #     and runner units, the enable link of the probe timer, the borg state directory
 #     /var/lib/wireguard-ops-cockpit/borg (root 0750, created once, never removed), the runner's system account (cockpit-runner, group
@@ -153,10 +158,8 @@ readonly TABLE=(
   # The general host door (doc/setup/host-run.md): its root helper and the
   # boot-time continuation of runs that asked for a reboot.
   "deploy/helpers/cockpit-host-run|$LIB/cockpit-host-run.mjs|755"
-  # Zustandsschritte nie mittendrin abbrechen: die eine Erkennung, die der Helfer importiert.
-  "deploy/helpers/cockpit-state-steps.mjs|$LIB/cockpit-state-steps.mjs|644"
-  # Rückweg-Regel (Backup ≤ 30 h, die zwei festen Ausnahmen): die eine Quelle für Helfer und API.
-  "deploy/helpers/cockpit-return-path.mjs|$LIB/cockpit-return-path.mjs|644"
+  # Its modules (state steps, return path, ...) are not listed here: helper_modules
+  # adds every non-executable deploy/helpers/*.mjs of the checked-out commit.
   "deploy/systemd/wireguard-ops-cockpit-host-run-resume.service|$UNITS/wireguard-ops-cockpit-host-run-resume.service|644"
   # Instanzrolle der Tür (Netz je Rolle, doc/setup/host-run.md): vps = borg-Frische +
   # Hoster-Snapshot. Ohne diese Datei scheitert jeder verändernde Lauf im Preflight.
@@ -165,6 +168,31 @@ readonly TABLE=(
   # package owns that path (a later release ships it), see install_table.
   "deploy/apparmor/bwrap-userns-restrict|$ROOT/etc/apparmor.d/bwrap-userns-restrict|644"
 )
+# What this run saves, installs and restores: the table plus the helper modules
+# of the checked-out commit (helper_modules, after the checkout). By pattern, not
+# by name: the old stand runs this script for the new one, and a fixed list made
+# PR #140 need two self-updates (its new module was not installed by the first).
+FOOTPRINT=("${TABLE[@]}")
+# A module whose target is already a table target (finding B1, card t_c3cec8d8):
+# deploy/helpers/cockpit-host-run.mjs would land on $LIB/cockpit-host-run.mjs, the
+# door's root helper that sudo runs through node, and replace it with bytes that
+# are no change of deploy/helpers/cockpit-host-run. The deploy stops with 73
+# before anything is saved or installed; the ERR trap returns to the old commit.
+helper_modules() { # libraries the helpers import: every non-executable deploy/helpers/*.mjs
+  local source target entry taken
+  for source in deploy/helpers/*.mjs; do
+    [ -f "$source" ] && [ ! -x "$source" ] || continue
+    target="$LIB/$(basename "$source")"
+    for entry in "${TABLE[@]}"; do
+      taken="${entry#*|}"; taken="${taken%|*}"
+      if [ "$taken" = "$target" ]; then
+        log "helper module $source would overwrite $target, installed from ${entry%%|*}; nothing installed"
+        return 73
+      fi
+    done
+    FOOTPRINT+=("$source|$target|644")
+  done
+}
 
 log() { echo "[vps-cockpit-deploy $(date -u +%H:%M:%S)] $*"; }
 [ "$(id -u)" -eq 0 ] || { log "needs root"; exit 67; }
@@ -331,7 +359,7 @@ self_update_env() { # the runner's configuration on this host
 save_targets() { # every target: its bytes, or the fact that it did not exist
   local entry target index=0
   [ -e "$BWRAP_PROFILE" ] || BWRAP_ABSENT=1
-  for entry in "${TABLE[@]}" "self-update.env|$CONFIG|644"; do
+  for entry in "${FOOTPRINT[@]}" "self-update.env|$CONFIG|644"; do
     target="${entry#*|}"; target="${target%|*}"
     if [ -e "$target" ]; then cp -a -- "$target" "$BACKUP/$index"; else : > "$BACKUP/$index.absent"; fi
     index=$((index + 1))
@@ -356,7 +384,7 @@ install_table() {
   local entry source rest target mode
   "$VISUDO" -cf deploy/sudoers/cockpit-executor >/dev/null
   ensure_runner_identity
-  for entry in "${TABLE[@]}"; do
+  for entry in "${FOOTPRINT[@]}"; do
     source="${entry%%|*}"; rest="${entry#*|}"; target="${rest%|*}"; mode="${rest##*|}"
     if [ "$target" = "$BWRAP_PROFILE" ] && "$DPKG_QUERY" -S "${BWRAP_PROFILE#"$ROOT"}" >/dev/null 2>&1; then
       log "bwrap-userns-restrict belongs to a package here; left as it is"
@@ -416,7 +444,7 @@ build_web() { # new image under the compose tag; the old id is kept for the roll
 
 restore_targets() { # exactly the saved bytes back; files that did not exist go away
   local entry target index=0 failures=0
-  for entry in "${TABLE[@]}" "self-update.env|$CONFIG|644"; do
+  for entry in "${FOOTPRINT[@]}" "self-update.env|$CONFIG|644"; do
     target="${entry#*|}"; target="${target%|*}"
     if [ -e "$BACKUP/$index.absent" ]; then
       rm -f -- "$target" || { log "rollback: could not remove $target"; failures=$((failures + 1)); }
@@ -490,6 +518,7 @@ log "deploying $REPO_COMMIT over $OLD (restart mode: ${COCKPIT_RESTART_MODE:-now
 git checkout -q -B main "$REPO_COMMIT"
 install_runtime
 build
+helper_modules
 save_targets
 INSTALLED=1
 install_table
