@@ -2204,8 +2204,9 @@ notkopie_probe() { # Wiederherstellungsprobe: eine feste Datei aus dem jüngsten
 #     wenn ein Backup, eine Wartung oder die Notkopie läuft oder der nächste
 #     borgmatic.timer-Lauf < 3 h entfernt ist. Ergebnis ausweichprobe.env.
 #   * Nie prune, compact, delete, --repair; config.yaml wird nie gelesen.
-# Die Quote der Box: dieselbe Zahl steht als `--storage-quota 900G` an der
-# authorized_keys-Zeile der Box (doc/setup/ausweichziel.md, beide Stellen).
+# Die Quote der Box: dieselbe Bytezahl steht als `--storage-quota 966367641600`
+# an der authorized_keys-Zeile der Box, nie mit Suffix (borg liest 900G als
+# 900·10⁹ Byte = 838 GiB; doc/setup/ausweichziel.md, „Falle Einheit“).
 readonly NOTKOPIE_QUOTA_BYTES=966367641600             # 900 GiB
 readonly NACHT_CGROUP_RE='/borgmatic\.service$'
 readonly AUSWEICHPROBE_UNIT="cockpit-borg-ausweichprobe.service"
