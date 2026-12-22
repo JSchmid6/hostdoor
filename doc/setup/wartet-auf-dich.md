@@ -255,6 +255,12 @@ Der Direktlink öffnet das Cockpit; nach dem Login springt die Seite zur Karte, 
 öffnet gleich ihre Details.
 Ist sie schon entschieden, steht dort „Die verlinkte Karte wartet nicht mehr".
 
+**Ereignisse statt Polling (seit 22.12.2026, Karte t_7bde8a77):** Mit `COCKPIT_EVENTS_SSE=on` bekommt
+James Statuswechsel, Freigabe erteilt/abgelehnt/abgelaufen und Lauf fertig/gescheitert seiner Jobs über
+`GET /api/hermes/events` (Server-Sent Events, Scope am Token nötig) gepusht; ein Ereignis eines Jobs in
+`blocked_user_approval` trägt denselben `operatorLink` wie die Job-API. Polling bleibt unverändert.
+Einzelheiten: `doc/setup/agent-events.md`.
+
 **Noch offen auf James' Seite** (nicht Teil dieses Repos): im Skill `cockpit` den `operatorLink`
 bei `blocked_user_approval` an Jochen weiterreichen; optional ein Cron, der `GET /api/inbox` liest
 und für neue Karten bzw. `reorders` meldet.

@@ -23,6 +23,7 @@ import type {
   UserSummary
 } from "@wireguard-ops-cockpit/domain";
 import { createAuthToken, hashPassword, hashAuthToken, verifyPassword } from "./auth.js";
+import { JobEventStore } from "./job-events.js";
 
 type SqliteValue = string | number | null;
 
@@ -220,6 +221,8 @@ function terminalBridge(terminalUrl: string | null, tmuxBackend: TmuxBackend, tm
 
 export class CockpitDatabase {
   private readonly database: BetterSqlite3.Database;
+  // Ereignisjournal der Jobs (job-events.ts); schreibt nur, wenn eingeschaltet.
+  readonly jobEvents: JobEventStore;
 
   constructor(filePath: string) {
     if (filePath !== ":memory:") {
@@ -228,6 +231,7 @@ export class CockpitDatabase {
 
     this.database = new BetterSqlite3(filePath);
     this.database.pragma("journal_mode = WAL");
+    this.jobEvents = new JobEventStore(this.database);
   }
 
   initialize(): void {
@@ -402,6 +406,7 @@ export class CockpitDatabase {
         FOREIGN KEY (session_id) REFERENCES cockpit_sessions(id)
       );
     `);
+    this.jobEvents.initialize();
 
     const cockpitSessionColumns = this.database
       .prepare("PRAGMA table_info(cockpit_sessions)")
@@ -721,25 +726,29 @@ export class CockpitDatabase {
     const id = randomUUID();
     const timestamp = now();
 
-    this.database
-      .prepare(
-        `INSERT INTO jobs
-         (id, session_id, kind, subject_id, status, requires_approval, approval_id, output_json, created_at, updated_at, completed_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-      )
-      .run(
-        id,
-        input.sessionId,
-        input.kind,
-        input.subjectId,
-        input.status,
-        input.requiresApproval ? 1 : 0,
-        input.approvalId || null,
-        stringifyJsonValue(input.output),
-        timestamp,
-        timestamp,
-        input.completedAt || null
-      );
+    const event = this.database.transaction(() => {
+      this.database
+        .prepare(
+          `INSERT INTO jobs
+           (id, session_id, kind, subject_id, status, requires_approval, approval_id, output_json, created_at, updated_at, completed_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        )
+        .run(
+          id,
+          input.sessionId,
+          input.kind,
+          input.subjectId,
+          input.status,
+          input.requiresApproval ? 1 : 0,
+          input.approvalId || null,
+          stringifyJsonValue(input.output),
+          timestamp,
+          timestamp,
+          input.completedAt || null
+        );
+      return this.jobEvents.enabled ? this.jobEvents.recordChange(null, this.getJob(id)!) : null;
+    })();
+    this.jobEvents.publish(event);
 
     return this.getJob(id)!;
   }
@@ -1068,21 +1077,25 @@ export class CockpitDatabase {
       throw new Error("job not found");
     }
 
-    this.database
-      .prepare(
-        `UPDATE jobs
-         SET status = ?, approval_id = ?, output_json = ?, updated_at = ?, completed_at = ?
-         WHERE id = ?`
-      )
-      .run(
-        input.status,
-        input.approvalId ?? current.approvalId,
-        stringifyJsonValue(input.output ?? current.output),
-        now(),
-        // null clears it (a job running again after the operator's approval); undefined keeps it.
-        input.completedAt === undefined ? current.completedAt : input.completedAt,
-        jobId
-      );
+    const event = this.database.transaction(() => {
+      this.database
+        .prepare(
+          `UPDATE jobs
+           SET status = ?, approval_id = ?, output_json = ?, updated_at = ?, completed_at = ?
+           WHERE id = ?`
+        )
+        .run(
+          input.status,
+          input.approvalId ?? current.approvalId,
+          stringifyJsonValue(input.output ?? current.output),
+          now(),
+          // null clears it (a job running again after the operator's approval); undefined keeps it.
+          input.completedAt === undefined ? current.completedAt : input.completedAt,
+          jobId
+        );
+      return this.jobEvents.enabled ? this.jobEvents.recordChange(current, this.getJob(jobId)!) : null;
+    })();
+    this.jobEvents.publish(event);
 
     return this.getJob(jobId)!;
   }

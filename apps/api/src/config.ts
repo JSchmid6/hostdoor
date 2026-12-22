@@ -48,6 +48,12 @@ export interface AppConfig {
   // doc/setup/host-run.md 2d): COCKPIT_PLAN_REVIEW=on schaltet sie ein; Vorgabe
   // aus, dann läuft ein host-run-Manifest wie bisher direkt zum Türsteher.
   planReview?: boolean;
+  // Ereignisstrom für Agenten (GET /api/hermes/events, Karte t_7bde8a77,
+  // doc/setup/agent-events.md): COCKPIT_EVENTS_SSE=on schaltet Strom und Journal
+  // ein; Vorgabe aus, dann antwortet die Route 503 und kein Job-Schreibpfad
+  // schreibt ins Journal (Rückweg: aus + API-Neustart).
+  eventsSse?: boolean;
+  eventStream?: EventStreamSettings;
   // Package source of the host door (card t_d7d34cf5, doc/setup/host-run.md 2c):
   // the operator's Forgejo, read with a read-only token from forgejo.env (root-
   // owned, read by the API unit as an optional EnvironmentFile). Without URL and
@@ -63,6 +69,35 @@ export interface AppConfig {
   // id. Off unless switched on and complete; the Cockpit click always stays.
   telegramApproval?: TelegramApprovalSettings | null;
 }
+
+// Alle Grenzen des Ereignisstroms an einer Stelle (job-events.ts, event-stream.ts).
+export interface EventStreamSettings {
+  heartbeatMs: number;
+  maxLifetimeMs: number;
+  maxPerActor: number;
+  maxTotal: number;
+  connectsPerMinute: number;
+  maxBufferedBytes: number;
+  replayPageSize: number;
+  retentionDays: number;
+  retentionRows: number;
+  pruneEvery: number;
+  expiryCheckMs: number;
+}
+
+export const EVENT_STREAM_DEFAULTS: EventStreamSettings = {
+  heartbeatMs: 15_000,
+  maxLifetimeMs: 60 * 60_000,
+  maxPerActor: 4,
+  maxTotal: 32,
+  connectsPerMinute: 30,
+  maxBufferedBytes: 1024 * 1024,
+  replayPageSize: 200,
+  retentionDays: 14,
+  retentionRows: 20_000,
+  pruneEvery: 500,
+  expiryCheckMs: 30_000,
+};
 
 export interface TelegramApprovalSettings {
   token: string;
@@ -124,6 +159,12 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     instanceRole: instanceRoleOf(env.COCKPIT_INSTANCE_ROLE),
     decisionCards: (env.COCKPIT_DECISION_CARD || "on").trim().toLowerCase() !== "off",
     planReview: (env.COCKPIT_PLAN_REVIEW || "off").trim().toLowerCase() === "on",
+    eventsSse: (env.COCKPIT_EVENTS_SSE || "off").trim().toLowerCase() === "on",
+    eventStream: {
+      ...EVENT_STREAM_DEFAULTS,
+      maxPerActor: positiveCount(env.COCKPIT_EVENTS_MAX_PER_ACTOR, EVENT_STREAM_DEFAULTS.maxPerActor),
+      maxTotal: positiveCount(env.COCKPIT_EVENTS_MAX_TOTAL, EVENT_STREAM_DEFAULTS.maxTotal),
+    },
     forgejoUrl: env.COCKPIT_FORGEJO_URL?.trim() || null,
     forgejoToken: env.COCKPIT_FORGEJO_TOKEN?.trim() || null,
     forgejoCaFile: env.COCKPIT_FORGEJO_CA?.trim() || null,
