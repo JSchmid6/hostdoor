@@ -145,8 +145,8 @@ geschrieben hat; fehlt eine, passiert nichts):
   geprüften Head, Marker `Cockpit-Zweitpruefung: FREIGABE <head-sha> opus` für genau diesen Head von
   einem Konto mit Schreibrecht. Ein anderer Head, ein fehlender Marker, ein Marker eines anderen
   Modells, ein Fremdkonto oder ein anderes Repo: kein Angebot.
-- Jeder Befund nennt eine Garantie und sein zitierter Code steht im geprüften Diff
-  (`quoteFound`). Keiner nennt G6 (Geheimnisse) oder G10 (Backups), keiner ist `INJECTION`.
+- Jeder Befund nennt eine Garantie und sein zitierter Code steht im geprüften Material
+  (`quoteFound`): im Diff oder im unveränderten Kontext daneben (`quoteSource`, Karte t_c3cec8d8). Keiner nennt G6 (Geheimnisse) oder G10 (Backups), keiner ist `INJECTION`.
 - Jeder installierte Diff (Basis, Commit, Diff-Hash) ist an den signierten Envelope gebunden.
 
 Text, Knopf, Prüfung des Tipps, Bindung, 30-min-Fenster, einmalige Verwendung, Abweisungen und

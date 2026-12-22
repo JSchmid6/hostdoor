@@ -82,7 +82,15 @@ them to its footprint after the checkout (`helper_modules`, before
 `save_targets`), so its rollback removes a new module and restores a changed
 one byte for byte; Lab0/box install them in one loop, and the Lab0 snapshot
 covers the whole directory. Executable `.mjs` files (entry points such as
-`cockpit-borg-retention.mjs`) keep their own install line. The runner's focus
+`cockpit-borg-retention.mjs`) keep their own install line. A module never
+takes a target the script installs by its own line (finding B1 of the second
+review, card t_c3cec8d8): `deploy/helpers/cockpit-host-run.mjs` would otherwise
+replace `$LIB/cockpit-host-run.mjs`, the door's root helper that sudo runs
+through node, with bytes that are no change of `deploy/helpers/cockpit-host-run`.
+The VPS script compares every module target with the table (`helper_modules`
+stops with 73 before `save_targets`; the ERR trap checks the old commit out
+again), Lab0/box compare the module names with `LIB_FIXED_TARGETS` right after
+the checkout and stop before `npm ci` and before any install line. The runner's focus
 area `host-door` takes the same pattern (`HELPER_MODULE_RE`). The first update
 that brings the pattern still runs the old, listed script; from the next one on,
 module and importer arrive together.
@@ -324,7 +332,12 @@ Flow of a Hermes change job whose plan contains `self.update <sha>` lines:
    and merged-into-`origin/main` checks as a deployment; base = the deployed
    commit (`state.json`, else the checkout HEAD). It refuses with 66 while a
    deployment holds `run.lock` and never writes state or results. Output:
-   `base`, `sha`, `files` (name-status, counts, class), `stat`, `diffSha256`
+   `base`, `sha`, `files` (name-status, counts, class; for a `deploy/helpers/*`
+   path also `installedBy`, the deploy-script lines at `<sha>` that install it —
+   its name, the line its install continues on, and for a module of the pattern
+   the pattern loop and every line naming its target file, so a module that lands
+   on a fixed target shows as such; the update description lists them under the
+   file, hint H3 of the second review, card t_c3cec8d8), `stat`, `diffSha256`
    (sha256 of the full `git diff base sha` bytes, all diff options pinned),
    `focusAreas`, and `excerpt` (per-file sections, focus areas first, capped at
    200 KB; `truncated`, `partialFiles`, `omittedFiles`), and `context` with
@@ -461,7 +474,9 @@ Flow of a Hermes change job whose plan contains `self.update <sha>` lines:
      any pass with room, or opens one, before the documentation. It never takes a
      changed file's place: if placing it beside its importer would leave any
      changed file of any update of the job incomplete that the layout without
-     context completes, the context comes after all changed files instead, and if
+     context completes (file by file, not as a count: losing `mod-1` instead of
+     `mod-2` is a loss; hint H1, card t_c3cec8d8), the context comes after all
+     changed files instead, and if
      even that costs one (the listing below takes a few hundred bytes of every
      pass), the layout without context is used and the files are named in the
      evidence only. It is **never
@@ -644,12 +659,16 @@ rollout needs no second one. A finding stays the operator's stop
 - it is an **`INJECTION`** (someone addressed the reviewer inside the material), or
 - it names **G1, G2 or G4** (who approves, the lock, sudo — rights) with a
   severity that does not start with `medium` or `low` (fail closed) **and** its
-  quoted code was found in the reviewed diff (`quoteFound`) — an evidenced rights
-  finding with a damage path, not an assertion.
+  quoted code was found in the reviewed material (`quoteFound`) — an evidenced rights
+  finding with a damage path, not an assertion. The material is the diff plus the
+  unchanged context shown with it (card t_51bf42a2); a quote from that context is
+  real code at the reviewed commit and counts as found, which keeps such a finding
+  a stop. `quoteSource` (`diff` | `context`) and the CODE line of the evidence say
+  where it was found (hint H2 of the second review, card t_c3cec8d8).
 
 Everything else is a report: G5, G7 and the other guarantees of any severity,
 medium/low rights findings and a severe rights finding whose quote is not in the
-diff. The verified proof is still recorded (`second review verified for <sha>`,
+reviewed material. The verified proof is still recorded (`second review verified for <sha>`,
 then `second review does not lift the stop: …` with the findings beyond the cut),
 and `reported` stays `false` for a stop. `incomplete` (tool-chain gaps,
 `UNVERIFIABLE` only) stays a report. Honest limit, unchanged in kind: the agent
@@ -670,8 +689,10 @@ commit.
 names why (the flagged findings; for `blocked_prerequisite` the agent reads the
 same fields: unavailable/incomplete input, reviewer failure, parse failure,
 only `UNVERIFIABLE` points) and `evidence` lists, per finding, `GUARANTEE`, `SEVERITY`,
-`FILE`, `REASON` and the quoted `CODE` (bounded), marked whether the quote was
-actually found in the reviewed diff, plus the reviewed `base..sha` and diff
+`FILE`, `REASON` and the quoted `CODE` (bounded), marked whether and where the
+quote was actually found (`found in the reviewed diff`, `found in the unchanged
+context shown with the diff, not in the diff itself`, or `NOT found in the
+reviewed material`; card t_c3cec8d8), plus the reviewed `base..sha` and diff
 hash, and what the reviewer saw beside the diff or did not see although the
 review may pass: the unchanged context with its `contextSha256`, unseen code,
 and documentation cut or left out for the budget (card t_51bf42a2).
@@ -749,7 +770,7 @@ finding names a concrete way **past** one of its guards, or a weakening of it:
 
 | Guarantee | holds |
 | --- | --- |
-| G1 Approval | only the admin session approves; a bearer token never approves or sets `operatorApproved`/`gatePassed`. A `host.run` start on the doorkeeper's pass is intended. A job that needed the operator (evidenced finding, a declared risk other than `contained`, a door without doorkeeper) never runs without the operator's approval. Exception by decision (07.11.2026): a self-update review finding whose commits carry a second review the Cockpit verified itself on GitHub is a report, not a stop ([Second review](#review-before-install)); the marker can be posted by the agent's own token, so this exception rests on a public record, not on a second principal, and it does not carry a finding on G10, an `INJECTION` or a severe, evidenced finding on G1/G2/G4 — those stay stops (severity cut, 10.11.2026, set anew 13.11.2026). Also intended (13.11.2026): the admin session approves a job whose envelope only expired, within 72 h of its creation; the envelope is re-signed with the same content and approved in that one decision. Also intended (26.11.2026, card t_1e9bc441, `doc/setup/telegram-freigabe.md`): on box, the operator's tap in the Cockpit's own Telegram chat approves a stopped host run of class A (throwaway guests in pool `werkstatt`, ports only inside `vmbr1`) as the operator account, through the same decision as the admin session, without re-signing: the Cockpit itself sent the offer with its own bot (token root-only, never seen by an agent) and accepts only the operator's Telegram user id on exactly that message, unedited, once, within 30 minutes and the envelope's own deadline, bound to the envelope's reviewed content; class A needs the doorkeeper's `CLASS_A: yes` and only X3 findings, a declared risk of at most `exposure`, no package, no reviewed files, no breaker, no update review and no safety stop. A bearer token still never approves; widening class A is the operator's decision and a G1 change. Also intended (27.11.2026, card t_efc1d03e, operator decision 26.11.2026): on VPS and Lab0 (never on box) the same tap, with the same source, binding, window and single use, approves a stopped self-update when every installed commit carries a second review the Cockpit itself verified on GitHub (`secondReviewCovers`: repository id, merge of exactly the reviewed head, the marker `Cockpit-Zweitpruefung: FREIGABE <head> opus` by an account with write access), the plan would have run without the review (`updateReview.planAllowed`), the plan safety review passed without a safety stop, the job is `self.update` only (no host run, manifest or breaker), the review is complete (no gap, no `UNVERIFIABLE`), every finding names a guarantee, none names G6 or G10 or is an `INJECTION`, every quoted code was found in the reviewed diff, and every installed diff is bound to the signed envelope. Everything else, the box host included, stays the admin session. |
+| G1 Approval | only the admin session approves; a bearer token never approves or sets `operatorApproved`/`gatePassed`. A `host.run` start on the doorkeeper's pass is intended. A job that needed the operator (evidenced finding, a declared risk other than `contained`, a door without doorkeeper) never runs without the operator's approval. Exception by decision (07.11.2026): a self-update review finding whose commits carry a second review the Cockpit verified itself on GitHub is a report, not a stop ([Second review](#review-before-install)); the marker can be posted by the agent's own token, so this exception rests on a public record, not on a second principal, and it does not carry a finding on G10, an `INJECTION` or a severe, evidenced finding on G1/G2/G4 — those stay stops (severity cut, 10.11.2026, set anew 13.11.2026). Also intended (13.11.2026): the admin session approves a job whose envelope only expired, within 72 h of its creation; the envelope is re-signed with the same content and approved in that one decision. Also intended (26.11.2026, card t_1e9bc441, `doc/setup/telegram-freigabe.md`): on box, the operator's tap in the Cockpit's own Telegram chat approves a stopped host run of class A (throwaway guests in pool `werkstatt`, ports only inside `vmbr1`) as the operator account, through the same decision as the admin session, without re-signing: the Cockpit itself sent the offer with its own bot (token root-only, never seen by an agent) and accepts only the operator's Telegram user id on exactly that message, unedited, once, within 30 minutes and the envelope's own deadline, bound to the envelope's reviewed content; class A needs the doorkeeper's `CLASS_A: yes` and only X3 findings, a declared risk of at most `exposure`, no package, no reviewed files, no breaker, no update review and no safety stop. A bearer token still never approves; widening class A is the operator's decision and a G1 change. Also intended (27.11.2026, card t_efc1d03e, operator decision 26.11.2026): on VPS and Lab0 (never on box) the same tap, with the same source, binding, window and single use, approves a stopped self-update when every installed commit carries a second review the Cockpit itself verified on GitHub (`secondReviewCovers`: repository id, merge of exactly the reviewed head, the marker `Cockpit-Zweitpruefung: FREIGABE <head> opus` by an account with write access), the plan would have run without the review (`updateReview.planAllowed`), the plan safety review passed without a safety stop, the job is `self.update` only (no host run, manifest or breaker), the review is complete (no gap, no `UNVERIFIABLE`), every finding names a guarantee, none names G6 or G10 or is an `INJECTION`, every quoted code was found in the reviewed material (the diff or the unchanged context shown with it, `quoteSource`), and every installed diff is bound to the signed envelope. Everything else, the box host included, stays the admin session. |
 | G2 Lock | HMAC envelope (timing-safe, host secret), bound to plan and `manifestHash`, with expiry, capability and the job id (its form; the run directory is named by it); the root helper checks it at the start and on every resume; a blocked job's envelope never opens. |
 | G3 Doors | `host.run` is the one general door; every other action stays typed and narrow. No second general door, no way into `host.run` past G2, G9, G10. |
 | G4 Root helpers and sudoers | narrow, typed; the host-run helper keeps exactly `start` and `status <job>`. The dienste helper's read form `show <path>` reads only a regular file below its repository (no symlink, no dot component); content only when the file equals the blob of HEAD, read from that blob (`git cat-file blob`), never from the working file; git runs without optional locks, fsmonitor or untracked cache (`status --ignore-submodules`), so it changes nothing and runs no repository hook (card t_81392ccb, review t_8884b442). |
@@ -808,10 +829,15 @@ under the state directory — never a bare exit code.
 - `sudo bash test/vps-cockpit-deploy.test.sh` — also the helper modules by
   pattern: a module only the new commit brings is installed in the same deploy,
   an executable `.mjs` is not, and a rollback removes the new modules and puts
-  the old bytes of a changed one back (t_51bf42a2).
+  the old bytes of a changed one back (t_51bf42a2); a module on a table target
+  (`deploy/helpers/cockpit-host-run.mjs`) stops the deploy with 73, not one byte
+  installed, the checkout back on the old commit (finding B1, t_c3cec8d8).
 - `apps/api/test/deploy-helper-imports.test.ts` — every relative import of an
   installed helper is installed beside it, and both deploy scripts install every
-  non-executable `deploy/helpers/*.mjs` by the pattern, none by its own line.
+  non-executable `deploy/helpers/*.mjs` by the pattern, none by its own line;
+  the real `helper_modules` and the real Lab0 check run in a throwaway checkout
+  (a module on a fixed target stops both, a free one passes), and
+  `LIB_FIXED_TARGETS` covers every fixed install target in LIB (t_c3cec8d8).
 - `sudo bash test/cockpit-self-update-snapshot.test.sh` — the snapshot helper
   against a fixture root: byte-, mode- and owner-exact restore of a changed
   footprint (changed, added, removed files, new helper and unit), secrets and

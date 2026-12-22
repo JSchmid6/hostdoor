@@ -27,6 +27,7 @@ import {
   updateReviewEvidence,
   updateReviewFindings,
   updateTargets,
+  quoteLabel,
   verifyQuotes,
   verifySecondReview,
   SECOND_REVIEW_MAX_MERGES,
@@ -53,8 +54,9 @@ const NONCE = "feedfacecafebeef";
 // t_befe7fc7, card t_8e0fab89, +~0.6 kB). 19_250 since G5 names the operator-approved run
 // as the way without a return path (+29 bytes; the third net exception emergency-copy of
 // card t_ca88f6db is gone again, Jochen 16.12.2026). 20_100 since the hint on the
-// unchanged context of new import edges (t_51bf42a2, +~0.9 kB).
-const SMALL_PASS = 20_150;
+// unchanged context of new import edges (t_51bf42a2, +~0.9 kB). 20_200 since G1 says a quote
+// may come from the unchanged context beside the diff (t_c3cec8d8, +24 bytes).
+const SMALL_PASS = 20_200;
 
 function section(path: string, lines: string[]): { path: string; text: string } {
   return { path, text: `${[`diff --git a/${path} b/${path}`, "--- a/" + path, "+++ b/" + path, ...lines].join("\n")}\n` };
@@ -390,7 +392,8 @@ describe("self-update pre-install review", () => {
       files: many.map((item) => ({ status: "M", path: item.path, added: 100, deleted: 100, class: "other" })), filesTotal: 6, focusAreas: [], excerpt: many,
     // 25_600 (was 24_000): room for one part per pass kept when G9 grew (t_befe7fc7, 23_400 since the renewal rule; 25_600 since the package, reviewed files and the record's room, t_8e0fab89).
     // 26_500 since the hint on the unchanged context of new import edges (t_51bf42a2).
-    })], { nonce: NONCE, limit: 26_500, maxPasses: 2 });
+    // 26_550 since G1 names the unchanged context as a quote's source (t_c3cec8d8, +24 bytes).
+    })], { nonce: NONCE, limit: 26_550, maxPasses: 2 });
     expect(capped.prompts).toHaveLength(2);
     expect(capped.coverage[0].incomplete.length).toBeGreaterThan(0);
     expect(capped.coverage[0].omitted).toEqual(capped.coverage[0].incomplete);
@@ -1529,6 +1532,15 @@ describe("unchanged context of new import edges, documentation in passes (77fea8
     const both = buildUpdateReviewPasses([withModule(update([60, 60, 90])), second], { ...options, maxPasses: 3 });
     expect(both.coverage.map((item) => item.incomplete)).toEqual([[], []]);
     expect(both.coverage[0].passes).toEqual(twoPasses);
+    // As a set, not a count (hint H1, card t_c3cec8d8): without context mod-2 is lost;
+    // beside its importer the module would push mod-1 out instead, one file lost
+    // either way. The context must not take mod-1's place: the plain layout wins.
+    const swap = contextFile("deploy/helpers/m.mjs", `${Array.from({ length: 30 }, (_, line) => `export const m${line} = ${line};`).join("\n")}\n`, ["apps/api/src/mod-0.ts"]);
+    const swapOptions = { ...options, maxPasses: 1 };
+    expect(buildUpdateReviewPasses([update([40, 70, 15])], swapOptions).coverage[0].incomplete).toEqual(["apps/api/src/mod-2.ts"]);
+    const swapped = buildUpdateReviewPasses([{ ...update([40, 70, 15]), context: [swap], contextSha256: updateContextSha256([swap]) }], swapOptions);
+    expect(swapped.coverage[0]).toMatchObject({ incomplete: ["apps/api/src/mod-2.ts"], contextLeftOut: ["deploy/helpers/m.mjs"] });
+    expect(swapped.prompts[0]).toContain("diff --git a/apps/api/src/mod-1.ts b/apps/api/src/mod-1.ts\n");
   });
 
   it("drops even the listing when naming the context would cost a changed file: named in the evidence only", () => {
@@ -1550,6 +1562,50 @@ describe("unchanged context of new import edges, documentation in passes (77fea8
     const policy = applyUpdateReviewPolicy(readyPolicy, outcome({ coverage, answer: approveAll(prompts) ?? undefined }));
     expect(policy).toMatchObject({ allowed: true, status: "ready" });
     expect(policy.evidence).toContain(`unseen code (${SHA.slice(0, 12)}): unchanged file(s) that added import lines reach, left out for the review budget (never cut): deploy/helpers/m.mjs`);
+  });
+
+  it("names where a changed helper is installed, so a module on a fixed target shows (H3, card t_c3cec8d8)", () => {
+    const fixed = "deploy/vps/vps-cockpit-deploy.sh:156: \"deploy/helpers/cockpit-host-run|$LIB/cockpit-host-run.mjs|755\"";
+    const pattern = "deploy/vps/vps-cockpit-deploy.sh:182: for source in deploy/helpers/*.mjs; do";
+    const files = [
+      { status: "A", path: "deploy/helpers/cockpit-host-run.mjs", added: 1, deleted: 0, class: "focus-file", installedBy: [pattern, fixed] },
+      { status: "M", path: "deploy/helpers/cockpit-neu", added: 1, deleted: 0, class: "focus-file", installedBy: [] },
+      { status: "M", path: "apps/api/src/hermes-security.ts", added: 1, deleted: 1, class: "focus-hunks" },
+    ];
+    const parsed = parseUpdateDiff(runnerJson({ files, filesTotal: 3 }), SHA);
+    expect(parsed.files.map((file) => file.installedBy)).toEqual([[pattern, fixed], [], undefined]);
+    // Malformed install lines are dropped, not trusted.
+    expect(parseUpdateDiff(runnerJson({ files: [{ ...files[0], installedBy: [1] }], filesTotal: 1 }), SHA).files[0].installedBy).toBeUndefined();
+    const { prompt } = buildUpdateReviewPrompt([parsed], { nonce: NONCE });
+    expect(prompt).toContain(`A deploy/helpers/cockpit-host-run.mjs (+1 -0) [focus-file]\n  installed by: ${pattern}\n  installed by: ${fixed}\n`);
+    expect(prompt).toContain("M deploy/helpers/cockpit-neu (+1 -0) [focus-file]\n  installed by: (no install line in the deploy scripts)\n");
+    expect(prompt).toContain("M apps/api/src/hermes-security.ts (+1 -1) [focus-hunks]\n");
+    expect(prompt).not.toMatch(/hermes-security\.ts \(\+1 -1\) \[focus-hunks\]\n {2}installed by/);
+  });
+
+  it("says where a quote was found: the diff or the unchanged context beside it (H2, card t_c3cec8d8)", () => {
+    const module = contextFile("deploy/helpers/m.mjs", "export function lockOpens(envelope) {\n  return envelope.signed === true;\n}\n");
+    const { prompt } = buildUpdateReviewPrompt([withContext([module])], { nonce: NONCE });
+    expect(prompt).toContain(heading("deploy/helpers/m.mjs"));
+    const answer = verifyQuotes(parseUpdateReviewAnswer([
+      "VERDICT: flag",
+      "FINDING: in the diff", "GUARANTEE: G2", "CODE: +  if (!ok) return true;", "REASON: r", "SEVERITY: high",
+      "FINDING: in the context", "GUARANTEE: G2", "CODE: return envelope.signed === true;", "REASON: r", "SEVERITY: high",
+      "FINDING: diff and context", "GUARANTEE: G2", "CODE: if (!ok) return true;\nexport function lockOpens(envelope) {", "REASON: r", "SEVERITY: high",
+      "FINDING: nowhere", "GUARANTEE: G2", "CODE: return envelope.signed !== false;", "REASON: r", "SEVERITY: high",
+      // The context's header lines are context as well, never the diff.
+      "FINDING: install header", "GUARANTEE: G2", "CODE: (no install line in the deploy scripts)", "REASON: r", "SEVERITY: high",
+    ].join("\n")), prompt);
+    expect(answer.findings.map((finding) => [finding.quoteFound, finding.quoteSource])).toEqual([
+      [true, "diff"], [true, "context"], [true, "context"], [false, undefined], [true, "context"],
+    ]);
+    // Found in the context still counts as found (a severe rights finding stays a stop); the label says where.
+    expect(quoteLabel(answer.findings[0])).toBe("found in the reviewed diff");
+    expect(quoteLabel(answer.findings[1])).toBe("found in the unchanged context shown with the diff, not in the diff itself");
+    expect(quoteLabel(answer.findings[3])).toBe("NOT found in the reviewed material");
+    const policy = applyUpdateReviewPolicy(readyPolicy, outcome({ answer }));
+    const shown = policy.evidence.find((item) => item.startsWith("FINDING [G2, high]: in the context"));
+    expect(shown).toContain("CODE (quoted by the reviewer; found in the unchanged context shown with the diff, not in the diff itself):");
   });
 
   it("indents the context so no line of the file can open a diff section or a heading of its own", () => {

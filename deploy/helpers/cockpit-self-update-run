@@ -767,6 +767,35 @@ def install_lines(sha, path):
     return lines[:CONTEXT_INSTALL_LINES]
 
 
+def helper_install_lines(sha, path):
+    """Where the deploy scripts at sha install a changed deploy/helpers file (hint H3
+    of the second review, card t_c3cec8d8): every line that is not a comment and
+    names it, with the line its install command continues on; for a module of the
+    pattern also the pattern loop and every line that names its target file name,
+    so a module that lands on a fixed target (finding B1) shows as such."""
+    name = posixpath.basename(path)
+    module = bool(HELPER_MODULE_RE.match(path))
+    lines = []
+    for script in CONTEXT_DEPLOY_SCRIPTS:
+        text = file_at(sha, script).split("\n")
+        for index, line in enumerate(text):
+            code = line.strip()
+            if not code or code.startswith("#"):
+                continue
+            if not (path in code or (module and (HELPER_MODULES_GLOB in code or "/" + name in code))):
+                continue
+            picked = [index]
+            if code.endswith("\\") and index + 1 < len(text):
+                picked.append(index + 1)
+            if index > 0 and text[index - 1].rstrip().endswith("\\"):
+                picked.insert(0, index - 1)
+            for number in picked:
+                entry = "%s:%d: %s" % (script, number + 1, text[number].strip())
+                if entry not in lines:
+                    lines.append(entry)
+    return lines[:CONTEXT_INSTALL_LINES]
+
+
 def import_context(sections, changed, sha):
     """Unchanged files that added import lines of changed code reach, whole, at sha.
     contextSha256: sha256 over path NUL text NUL of every item, in order (a left-out
@@ -843,8 +872,12 @@ def review_report(base, sha, raw):
     files = []
     for status, path in changed:
         added, deleted = counts.get(path, (None, None))
-        files.append({"status": status, "path": path, "added": added, "deleted": deleted,
-                      "class": classify_path(path, status, precise, focus)})
+        entry = {"status": status, "path": path, "added": added, "deleted": deleted,
+                 "class": classify_path(path, status, precise, focus)}
+        if path.startswith("deploy/helpers/"):
+            # Where it lands on the host (H3): the reviewer sees the target, not only the name.
+            entry["installedBy"] = helper_install_lines(sha, path)
+        files.append(entry)
     classes = {entry["path"]: entry["class"] for entry in files}
     ordered = sorted(enumerate(sections), key=lambda item: (CLASS_ORDER.get(classes.get(item[1]["path"], "other"), 5), item[0]))
     parts, omitted, partial = [], [], []

@@ -162,9 +162,10 @@ Dateien auf Lab0:
 
 ## Ausrollen
 
-Lab0 rollt über die Tabelle von Schritt 8 seines Deploy-Skripts
-`homeserver-cockpit-deploy.sh` aus (liegt nicht in diesem Repo, Quelle Nextcloud
-`/Documents/homeserver-cockpit-deploy.sh`). Die Zeilen dafür:
+Lab0 rollt über Schritt 8 seines Deploy-Skripts aus, das in diesem Repo liegt:
+`deploy/lab0/homeserver-cockpit-deploy.sh` (Block `if [ "$COCKPIT_ROLE" = "lab0" ]`,
+nur für die Rolle lab0; ein Selbst-Update startet die installierte Kopie unter
+`/usr/local/lib/wireguard-ops-cockpit/homeserver-cockpit-deploy.sh`). Die Zeilen dafür:
 
 ```bash
 install -m 755 -o root -g root "$COCKPIT_DIR/deploy/helpers/cockpit-borg-retention" /usr/local/sbin/cockpit-borg-retention

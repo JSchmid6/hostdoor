@@ -46,6 +46,8 @@ import {
 // so it holds for any text (a character is at least one byte).
 export const UPDATE_REVIEW_PROMPT_LIMIT = agentPromptLimit("safety");
 const FILE_LIST_BUDGET = 8_000;
+// Install lines shown per changed helper (the runner sends at most 10).
+const INSTALL_LINES_SHOWN = 10;
 const NAME_LIST_BUDGET = 500;
 const EVIDENCE_ITEM_LIMIT = 4_000;
 const SHA = /^[a-f0-9]{40}$/;
@@ -115,6 +117,9 @@ export interface UpdateDiffFile {
   added: number | null;
   deleted: number | null;
   class: string;
+  // deploy/helpers/* only (hint H3, card t_c3cec8d8): the deploy-script lines at
+  // the target commit that install it, so the reviewer sees where it lands.
+  installedBy?: string[];
 }
 
 export interface UpdateDiffSection {
@@ -185,7 +190,12 @@ export interface UpdateReviewFinding {
   reason: string;
   severity: string;
   quoteFound: boolean;
+  // Where the quote was found (verifyQuotes): every line in the diff, or at
+  // least one only in the unchanged context shown beside it. Absent when not found.
+  quoteSource?: UpdateQuoteSource;
 }
+
+export type UpdateQuoteSource = "diff" | "context";
 
 export interface UpdateReviewAnswer {
   verdict: "approve" | "flag" | "invalid";
@@ -300,6 +310,8 @@ export function parseUpdateDiff(raw: string, expectedSha: string, kind: UpdateKi
       added: typeof file.added === "number" ? file.added : null,
       deleted: typeof file.deleted === "number" ? file.deleted : null,
       class: typeof file.class === "string" ? file.class : "other",
+      ...(Array.isArray(file.installedBy) && file.installedBy.every((line) => typeof line === "string")
+        ? { installedBy: (file.installedBy as string[]).slice(0, INSTALL_LINES_SHOWN).map((line) => line.slice(0, 300)) } : {}),
     }];
   });
   const focusAreas = data.focusAreas.flatMap((item): UpdateFocusArea[] => {
@@ -461,7 +473,11 @@ function describeUpdate(diff: UpdateDiff, index: number, total: number): string 
   let others = 0;
   let used = 0;
   for (const file of diff.files) {
-    const line = `${file.status} ${file.path} (+${file.added ?? "?"} -${file.deleted ?? "?"}) [${file.class}]`;
+    // A changed helper names where the deploy scripts put it (H3): a module whose
+    // target is another helper's (finding B1) is visible here, not only by name.
+    const installed = file.installedBy === undefined ? []
+      : file.installedBy.length ? file.installedBy.map((entry) => `  installed by: ${entry}`) : ["  installed by: (no install line in the deploy scripts)"];
+    const line = [`${file.status} ${file.path} (+${file.added ?? "?"} -${file.deleted ?? "?"}) [${file.class}]`, ...installed].join("\n");
     if (!focus.has(file.path) && used + line.length > FILE_LIST_BUDGET) { others += 1; continue; }
     lines.push(line);
     used += line.length;
@@ -535,9 +551,11 @@ export function splitAtHunks(path: string, text: string, fitsAlone: (text: strin
 // look like, then every line of the file indented by one space (as a diff's
 // context lines are), so no line of it can open a section of its own. It is
 // data like the diff and stands between the same nonce markers.
+const CONTEXT_HEADING = "### Unchanged file at the target commit (context, not part of the diff): ";
+
 function contextSection(item: UpdateContextFile): string {
   const lines = [
-    `### Unchanged file at the target commit (context, not part of the diff): ${item.path}`,
+    `${CONTEXT_HEADING}${item.path}`,
     `imported by added lines of: ${item.importedBy.join(", ")}`,
     "installed by:",
     ...(item.installedBy.length ? item.installedBy : ["(no install line in the deploy scripts)"]).map((line) => `  ${line}`),
@@ -573,7 +591,9 @@ function contextSection(item: UpdateContextFile): string {
 // after the files the review must see into a pass with room, else it opens
 // one; before the documentation. It never takes a changed file's place: when
 // placing it behind its importer would cost any changed file of any update its
-// complete review (compared with the layout without any context), the context
+// complete review (compared with the layout without any context, file by file:
+// the files a layout loses must be among those the layout without context
+// loses, not just as many), the context
 // comes after all changed files instead, and if even that costs one, the
 // layout without context is used (then even its listing is left out, and the
 // files are named in the evidence only). It is never cut: a file that fits
@@ -583,10 +603,14 @@ export function buildUpdateReviewPasses(diffs: UpdateDiff[], options: { nonce?: 
   const settled = { ...options, nonce: options.nonce || randomBytes(8).toString("hex") };
   const plain = layoutReviewPasses(diffs, settled, "none");
   if (!diffs.some((diff) => diff.context?.length)) return plain;
-  const lost = (layout: typeof plain) => layout.coverage.reduce((sum, item) => sum + item.incomplete.length, 0);
+  // Compared as sets, not counts (hint H1 of the second review, card t_c3cec8d8):
+  // a layout that loses mod-1 instead of mod-2 loses as many files, but a
+  // different one, so the context would have taken a changed file's place.
+  const lost = (layout: typeof plain) => layout.coverage.flatMap((item) => item.incomplete.map((path) => `${item.sha}\0${path}`));
+  const plainLost = new Set(lost(plain));
   for (const mode of ["beside", "after"] as const) {
     const layout = layoutReviewPasses(diffs, settled, mode);
-    if (lost(layout) <= lost(plain)) return layout;
+    if (lost(layout).every((entry) => plainLost.has(entry))) return layout;
   }
   return plain;
 }
@@ -872,20 +896,48 @@ export function parseUpdateReviewAnswer(raw: string): UpdateReviewAnswer {
 // Marks whether a finding's quoted code actually occurs in the material the
 // reviewer saw (whitespace-insensitive, diff prefixes ignored). A quote that is
 // not found is shown to the operator as such; it never changes the verdict.
+//
+// The material is the diff and, beside it, the unchanged context of new import
+// edges (contextSection). A quote from the context is real code at the reviewed
+// commit, so it counts as found; quoteSource says where it was (hint H2 of the
+// second review, card t_c3cec8d8): "diff" when every quoted line is in the diff
+// part, "context" when at least one is only in the unchanged context.
 export function verifyQuotes(answer: UpdateReviewAnswer, prompt: string): UpdateReviewAnswer {
   const normalize = (text: string) => text.replace(/\s+/g, " ").trim();
   const begin = prompt.indexOf("\nBEGIN_REVIEW_DATA ");
   const end = prompt.lastIndexOf("\nEND_REVIEW_DATA ");
   const material = begin >= 0 && end > begin ? prompt.slice(begin, end) : "";
-  const haystack = normalize(material.split("\n").map((line) => line.replace(/^[+\- ]/, "")).join("\n"));
+  const strip = (lines: string[]) => normalize(lines.map((line) => line.replace(/^[+\- ]/, "")).join("\n"));
+  const inDiff = strip(withoutContext(material));
+  const anywhere = strip(material.split("\n"));
   const findings = answer.findings.map((finding) => {
     // Models often escape quotes inside a quote (\" for "); that is not a different line.
     const quoted = finding.code.split("\n")
       .map((line) => normalize(line.replace(/^\s*[+-]?\s?/, "").replace(/\\(["'])/g, "$1")))
       .filter((line) => line.length >= 8 && !/^\.{3}|^\[\.\.\./.test(line));
-    return { ...finding, quoteFound: quoted.length > 0 && quoted.every((line) => haystack.includes(line)) };
+    const quoteFound = quoted.length > 0 && quoted.every((line) => anywhere.includes(line));
+    if (!quoteFound) return { ...finding, quoteFound };
+    const quoteSource: UpdateQuoteSource = quoted.every((line) => inDiff.includes(line)) ? "diff" : "context";
+    return { ...finding, quoteFound, quoteSource };
   });
   return { ...answer, findings };
+}
+
+// The lines of the review material without the unchanged context files (each
+// one's heading, its two header lines and its body, every line of which
+// contextSection indents by one space). A context section ends at the first
+// line after its header that is not indented; no line of its body can end it.
+function withoutContext(material: string): string[] {
+  const lines: string[] = [];
+  let header = 0;
+  let inContext = false;
+  for (const line of material.split("\n")) {
+    if (line.startsWith(CONTEXT_HEADING)) { inContext = true; header = 2; continue; }
+    if (inContext && (header > 0 || line.startsWith(" "))) { header = Math.max(0, header - 1); continue; }
+    inContext = false;
+    lines.push(line);
+  }
+  return lines;
 }
 
 // The answers of all review passes as one: the union of their findings. One
@@ -929,12 +981,21 @@ export async function runUpdateReviewPasses(prompts: string[], runner: (prompt: 
   return { ...(answer ? { answer } : {}), ...(errors.length ? { reviewerError: errors.join("; ") } : {}) };
 }
 
+// Where a quote was found, for the operator: the diff, or the unchanged
+// context beside it (real code at the reviewed commit, but not a change).
+export function quoteLabel(finding: Pick<UpdateReviewFinding, "quoteFound" | "quoteSource">): string {
+  if (!finding.quoteFound) return "NOT found in the reviewed material";
+  return finding.quoteSource === "context"
+    ? "found in the unchanged context shown with the diff, not in the diff itself"
+    : "found in the reviewed diff";
+}
+
 function describeFinding(finding: UpdateReviewFinding): string {
   return clip([
     `FINDING [${finding.guarantee || "?"}, ${finding.severity || "?"}]: ${finding.title || "(untitled)"}`,
     `FILE: ${finding.file || "(not given)"}`,
     `REASON: ${finding.reason || "(not given)"}`,
-    `CODE (quoted by the reviewer; ${finding.quoteFound ? "found" : "NOT found"} in the reviewed diff):`,
+    `CODE (quoted by the reviewer; ${quoteLabel(finding)}):`,
     finding.code || "(no code quoted)",
   ].join("\n"), EVIDENCE_ITEM_LIMIT);
 }
@@ -1065,7 +1126,7 @@ export function updateReviewFindings(outcome: UpdateReviewOutcome): {
 //   stays, and so does every other stop outside this review.
 // - severity cut (operator decision 10.11.2026, variant C, narrowed
 //   13.11.2026): a finding on G10, an INJECTION, or a high (or unreadable)
-//   finding on G1/G2/G4 whose quote was found in the diff (secondReviewStops)
+//   finding on G1/G2/G4 whose quote was found in the reviewed material (secondReviewStops)
 //   keeps the finding's stop although the proof holds; the verified proof is
 //   still recorded in the evidence.
 export function applyUpdateReviewPolicy<P extends ReviewedPolicy>(policy: P, outcome: UpdateReviewOutcome): P {
