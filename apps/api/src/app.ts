@@ -132,7 +132,8 @@ import {
   type ReviewedFile,
 } from "./host-run.js";
 import { forgejoApiFetch, loadHostRunPackage, type ForgejoFetch, type PackageSource } from "./host-run-package.js";
-import { checkHostRunSyntax, hostRunPlanPreview, syntaxFindingText } from "./host-run-syntax.js";
+import { hostRunPlanPreview } from "./host-run-plan-preview.js";
+import { checkHostRunSyntax, syntaxFindingText } from "./host-run-syntax.js";
 import { createTelegramApproval, telegramBotCall, type TelegramCall } from "./telegram-approval.js";
 
 interface AppOptions {

@@ -2,12 +2,11 @@ import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 
 import { classifyHostRunFocus, type HostRunManifest } from "../src/host-run.js";
+import { hostRunPlanPreview, PLAN_PREVIEW_MAX_LINES } from "../src/host-run-plan-preview.js";
 import {
   bashSyntaxError,
   checkHostRunSyntax,
   DEFAULT_SYNTAX_TOOLS,
-  hostRunPlanPreview,
-  PLAN_PREVIEW_MAX_LINES,
   shellPython,
   syntaxSummary,
 } from "../src/host-run-syntax.js";
