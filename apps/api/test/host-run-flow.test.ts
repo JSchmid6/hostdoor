@@ -82,7 +82,7 @@ const planWith = (...manifests: Array<{ version: string }>) => [
 // exactly as on the host ("prompt length <n> exceeds verifier limit <bound>").
 const { validateRequest } = await import("../../agent-broker/src/index.mjs") as { validateRequest: (request: unknown) => unknown };
 
-async function setup(options: { plan: string; doorkeeper: string; intent?: string; ownedByAutomation?: boolean; diensteShow?: (path: string) => Record<string, unknown>; seed?: (database: CockpitDatabase, sessionId: string) => void; hostState?: () => Record<string, unknown> | null; instanceRole?: "vps" | "lab0" | null; borgStatus?: () => Record<string, unknown>; doorkeeperWait?: Promise<void>; logTail?: string; runStatus?: string; verifier?: () => Record<string, unknown>; runnerBroker?: boolean; forgejoFetch?: ForgejoFetch; packageOwners?: string[]; explainer?: string; planReview?: boolean }) {
+async function setup(options: { plan: string; doorkeeper: string; intent?: string; ownedByAutomation?: boolean; diensteShow?: (path: string) => Record<string, unknown>; seed?: (database: CockpitDatabase, sessionId: string) => void; hostState?: () => Record<string, unknown> | null; instanceRole?: "vps" | "lab0" | null; borgStatus?: () => Record<string, unknown>; doorkeeperWait?: Promise<void>; logTail?: string; runStatus?: string; verifier?: () => Record<string, unknown>; runnerBroker?: boolean; forgejoFetch?: ForgejoFetch; packageOwners?: string[]; explainer?: string; planReview?: boolean; borgStatusReader?: () => Promise<string>; borgStatusMaxWaitMs?: number }) {
   const dir = mkdtempSync(path.join(tmpdir(), "host-run-flow-"));
   cleanup.push(() => rmSync(dir, { recursive: true, force: true }));
   const seed = new CockpitDatabase(path.join(dir, "cockpit.sqlite"));
@@ -124,6 +124,8 @@ async function setup(options: { plan: string; doorkeeper: string; intent?: strin
   const app = await createApp({
     config: config(dir, { executorBrokerSocket: path.join(dir, "executor.sock"), executorBrokerSecret: BROKER_SECRET, agentBrokerSocket: path.join(dir, "agent.sock"), runnerBrokerSocket: options.runnerBroker === false ? null : path.join(dir, "agent.sock"), instanceRole: options.instanceRole ?? null, packageOwners: options.packageOwners ?? [], planReview: options.planReview }),
     ...(options.forgejoFetch ? { forgejoFetch: options.forgejoFetch } : {}),
+    ...(options.borgStatusReader ? { borgStatusReader: options.borgStatusReader } : {}),
+    ...(options.borgStatusMaxWaitMs === undefined ? {} : { borgStatusMaxWaitMs: options.borgStatusMaxWaitMs }),
     hostRunReviewRunner: async (prompt) => { doorkeeperPrompts.push(prompt); await options.doorkeeperWait; return options.doorkeeper; },
     hostRunPollMs: 10,
   });
@@ -672,6 +674,51 @@ describe("host door: no young backup on the VPS", () => {
     expect(String(job.output?.explanation?.reason)).toContain("the backup state is not readable");
     expect(flow.executorCalls.some((call) => call.payload.action === "host.run")).toBe(false);
     expect(flow.inspect.hasAudit("hermes.change.failed", job.id)).toBe(false);
+  });
+
+  // Incident 20.12.2026 (job df4d41bb): while Lab0 is off the status unit takes
+  // ~30 s, longer than the 25 s the display waits. The decision used to read the
+  // state from BEFORE its own measurement and blocked despite a fresh Box
+  // archive. The job now waits for the measurement itself; the display's cap is
+  // shortened here so the same race happens in a few milliseconds.
+  const slowReader = (report: () => string, delayMs = 150) => async () => {
+    await new Promise((resolve) => setTimeout(resolve, delayMs));
+    return report();
+  };
+
+  it("waits for a slow measurement and sees the young backup instead of the state before it", async () => {
+    const flow = await setup({
+      plan: planWith(hostRun), doorkeeper: "VERDICT: pass", instanceRole: "vps",
+      borgStatusMaxWaitMs: 20, borgStatusReader: slowReader(() => borgReport(2).output),
+    });
+    const job = await flow.submit();
+    expect(job.status).toBe("completed");
+    expect(JSON.stringify(job.output?.policy)).toContain("return path: last successful borg backup");
+    expect(flow.executorCalls.find((call) => call.payload.action === "host.run")!.payload.envelope).toMatchObject({ gatePassed: true });
+  });
+
+  it("a slow measurement without a young backup still waits for the operator", async () => {
+    const flow = await setup({
+      plan: planWith(hostRun), doorkeeper: "VERDICT: pass", instanceRole: "vps",
+      borgStatusMaxWaitMs: 20, borgStatusReader: slowReader(() => borgReport(50, "exit-code").output),
+    });
+    const job = await flow.submit();
+    expect(job.status).toBe("blocked_user_approval");
+    expect(String(job.output?.explanation?.reason)).toContain("No young backup");
+    expect(String(job.output?.explanation?.reason)).toContain("h old (limit 30 h)");
+    expect(flow.executorCalls.some((call) => call.payload.action === "host.run")).toBe(false);
+  });
+
+  it("a slow measurement that ends with a finding and no young backup is no return path", async () => {
+    const flow = await setup({
+      plan: planWith(hostRun), doorkeeper: "VERDICT: pass", instanceRole: "vps",
+      borgStatusMaxWaitMs: 20,
+      borgStatusReader: async () => { await new Promise((resolve) => setTimeout(resolve, 150)); throw new Error(`borg status failed (exit 2)\n${borgReport(50, "exit-code").output}`); },
+    });
+    const job = await flow.submit();
+    expect(job.status).toBe("blocked_user_approval");
+    expect(String(job.output?.explanation?.reason)).toContain("No young backup");
+    expect(flow.executorCalls.some((call) => call.payload.action === "host.run")).toBe(false);
   });
 
   it("a young backup changes nothing: the doorkeeper's pass starts the run", async () => {

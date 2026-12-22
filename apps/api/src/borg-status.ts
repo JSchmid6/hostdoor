@@ -322,8 +322,17 @@ export interface BorgStatusServiceOptions {
 
 export interface BorgStatusService {
   view: () => BorgStatusView;
-  /** Misst bei Bedarf (oder erzwingend) und wartet höchstens `waitMs`. */
-  measure: (options?: { waitMs?: number; force?: boolean }) => Promise<BorgStatusView>;
+  /**
+   * Misst bei Bedarf (oder erzwingend) und wartet höchstens `waitMs`.
+   *
+   * `settle: true` wartet stattdessen, bis die gestartete (oder schon laufende)
+   * Messung zu Ende ist — ohne die Obergrenze `maxWaitMs`. Für Entscheidungen
+   * (Backup-Riegel im Job), die nie auf dem Stand VOR der Messung beruhen dürfen:
+   * `waitMs` ist für Anzeigen gedacht, die schnell antworten und den letzten
+   * Stand mit „Messung läuft“ zeigen. Die Dauer ist durch den Timeout des
+   * Executors begrenzt (`readReport` endet immer, ein Fehler wird zum Befund).
+   */
+  measure: (options?: { waitMs?: number; force?: boolean; settle?: boolean }) => Promise<BorgStatusView>;
 }
 
 const DEFAULT_TTL_MS = 10 * 60 * 1000;
@@ -426,11 +435,15 @@ export function createBorgStatusService(options: BorgStatusServiceOptions): Borg
     };
   }
 
-  async function measure(opts: { waitMs?: number; force?: boolean } = {}): Promise<BorgStatusView> {
+  async function measure(opts: { waitMs?: number; force?: boolean; settle?: boolean } = {}): Promise<BorgStatusView> {
     if ((opts.force === true || isStale()) && (inFlight !== null || !throttled())) {
       const pending = startMeasurement(opts.force === true ? "refresh" : "ttl");
-      const waitMs = Math.min(Math.max(opts.waitMs ?? 0, 0), maxWaitMs);
-      if (waitMs > 0) await Promise.race([pending, delay(waitMs)]);
+      if (opts.settle === true) {
+        await pending;
+      } else {
+        const waitMs = Math.min(Math.max(opts.waitMs ?? 0, 0), maxWaitMs);
+        if (waitMs > 0) await Promise.race([pending, delay(waitMs)]);
+      }
     }
     return view();
   }
