@@ -9,16 +9,18 @@ import { type Command, splitShell, type Word } from "./host-run-shell-split.js";
 // character". The doorkeeper had passed it, and `bash -n` passes it too (the
 // shell text is fine, the Python inside is not). So the test does both, and
 // nothing of the plan is ever executed:
-//   - every `run` of steps and checks through `/bin/bash --noprofile --norc -n`
-//     (the helper's shell, script on stdin, empty environment, short limit);
+//   - every `run` of steps and checks through
+//     `/bin/bash --noprofile --norc -O extglob -n` (the helper's shell, script
+//     on stdin, environment only LANG=C.UTF-8, short limit);
 //   - the Python inside: the argument of `python3 -c` (also -I/-B, python,
 //     /usr/bin/python3, behind env/timeout/nice/sudo, inside $(…), `bash -c`)
 //     and the body of a here-document or here-string fed to `python3 -`,
 //     parsed with ast.parse by `python3 -I` over stdin.
 // The shell text is split the way bash splits it (quotes, $'…', line
 // continuation, comments, operators, here-documents). What cannot be split or
-// is not static (code built from variables or substitutions, Python reading a
-// pipe or a file, python named as another command's argument) is reported as
+// is not static (code built from variables or substitutions, a command name
+// from an expansion, `bash -c`/`eval` with shell text built at run time, Python
+// reading a pipe or a file, python named as another command's argument) is reported as
 // "not checked" with the step — never silently as ok. A finding stops the job
 // before any model runs; it names a broken plan and is no security decision
 // (that stays with the doorkeeper).
@@ -127,7 +129,13 @@ export function shellPython(run: string, depth = 0): ShellPython {
     const name = words[start] ? basename(words[start].text) : "";
     const later = words.findIndex((w, index) => index > start && PYTHON.test(basename(w.text)));
     const at = PYTHON.test(name) ? start : WRAPPERS.has(name) ? later : -1;
-    if (at >= 0) {
+    // A command name from an expansion (`$PY -c …`, `"${PYTHON:-python3}" -c …`,
+    // also behind a wrapper) can be any interpreter: not checked (H3, t_913be6c4).
+    const dynamicName = words[start]?.dynamic ? start
+      : WRAPPERS.has(name) && later < 0 ? words.findIndex((w, index) => index > start && w.dynamic && /^-[A-Za-z]*c/.test(words[index + 1]?.text ?? "")) : -1;
+    if (dynamicName >= 0) {
+      unchecked.push(`command named through a shell expansion (${words[dynamicName].text.slice(0, 60)}); what it runs is not checked`);
+    } else if (at >= 0) {
       const via = basename(words[at].text);
       if (words[at].dynamic) unchecked.push(`interpreter named through a shell expansion: ${via.slice(0, 60)}`);
       else interpreterInput(command, via, snippets, unchecked, pythonUse(words, at + 1));
@@ -135,9 +143,12 @@ export function shellPython(run: string, depth = 0): ShellPython {
       const flag = words.findIndex((w, index) => index > start && /^-[A-Za-z]*c[A-Za-z]*$/.test(w.text));
       const code = flag >= 0 ? words[flag + 1] : undefined;
       if (code && !code.dynamic) deeper(code.text);
+      else if (code) unchecked.push(`${name} -c runs shell text built at run time (expansion or substitution); not checked`);
       else if (words.some((w) => /python/.test(w.text))) unchecked.push(`${name} runs shell text built at run time that mentions python`);
-    } else if (name === "eval" && words.some((w) => /python/.test(w.text))) {
-      unchecked.push("eval builds shell text at run time that mentions python");
+    } else if (name === "eval") {
+      const args = words.slice(start + 1);
+      if (args.some((w) => w.dynamic)) unchecked.push("eval runs shell text built at run time (expansion or substitution); not checked");
+      else if (args.some((w) => /python/.test(w.text))) unchecked.push("eval builds shell text at run time that mentions python");
     } else if (later >= 0 && words.slice(later + 1).some((w) => /^-[A-Za-z]*c/.test(w.text))) {
       // find -exec, xargs, ssh …: python as another command's argument.
       unchecked.push(`${basename(words[later].text)} -c as an argument of ${name.slice(0, 40)}`);
@@ -151,14 +162,14 @@ export function shellPython(run: string, depth = 0): ShellPython {
 
 interface Spawned { code: number | null; stdout: string; stderr: string; error: string | null }
 
-function runWithInput(command: string, args: string[], input: string, timeoutMs: number): Promise<Spawned> {
+function runWithInput(command: string, args: string[], input: string, timeoutMs: number, env: Record<string, string> = {}): Promise<Spawned> {
   return new Promise((resolve) => {
     let stdout = "";
     let stderr = "";
     let settled = false;
     const finish = (result: Spawned) => { if (!settled) { settled = true; resolve(result); } };
-    // Empty environment: no secret of the API reaches the parsers.
-    const child = spawn(command, args, { env: {}, stdio: ["pipe", "pipe", "pipe"], timeout: timeoutMs, killSignal: "SIGKILL" });
+    // Empty environment (bash only gets LANG): no secret of the API reaches the parsers.
+    const child = spawn(command, args, { env, stdio: ["pipe", "pipe", "pipe"], timeout: timeoutMs, killSignal: "SIGKILL" });
     child.stdout.setEncoding("utf8").on("data", (chunk: string) => { if (stdout.length < 1_000_000) stdout += chunk; });
     child.stderr.setEncoding("utf8").on("data", (chunk: string) => { if (stderr.length < 100_000) stderr += chunk; });
     child.on("error", (error) => finish({ code: null, stdout, stderr, error: error.message }));
@@ -185,8 +196,15 @@ const AST_CHECK = [
 
 type ParseResult = { line: number | null; message: string } | { unchecked: string } | null;
 
+// Like the helper's step shell (deploy/helpers/cockpit-host-run: LANG=C.UTF-8).
+// `-O extglob`: bash parses line by line, so a plan's own `shopt -s extglob`
+// takes effect before `ls !(x)` is read when it runs; `-n` executes no shopt
+// and would reject the pattern (H2/H9, t_913be6c4).
+export const BASH_SYNTAX_ARGS = ["--noprofile", "--norc", "-O", "extglob", "-n"];
+export const BASH_SYNTAX_ENV = { LANG: "C.UTF-8" };
+
 export async function bashSyntaxError(run: string, tools: SyntaxTools): Promise<ParseResult> {
-  const result = await runWithInput(tools.bash, ["--noprofile", "--norc", "-n"], run, tools.timeoutMs);
+  const result = await runWithInput(tools.bash, BASH_SYNTAX_ARGS, run, tools.timeoutMs, BASH_SYNTAX_ENV);
   if (result.error) return { unchecked: `bash -n not available: ${result.error}` };
   if (result.code === 0) return null;
   const text = result.stderr.trim().split("\n").find((line) => line.trim()) ?? `bash -n exit ${result.code}`;
@@ -251,10 +269,12 @@ export function syntaxFindingText(error: SyntaxFinding): string {
   return `${error.where}: ${error.tool === "bash" ? "bash -n" : "Python"}${error.line !== null ? `, Zeile ${error.line}` : ""}: ${error.message}`;
 }
 
+// "ok" only when nothing stayed unchecked; otherwise "teilweise geprüft" (H4, t_913be6c4).
 export function syntaxSummary(result: HostRunSyntaxResult): string {
+  const open = [...new Set(result.unchecked.map((item) => item.where))];
+  const counts = `(bash -n ${result.shellChecked}, Python ${result.pythonChecked})`;
   const head = result.errors.length
     ? `FEHLER (${result.errors.length}): ${result.errors.slice(0, 2).map(syntaxFindingText).join("; ")}`
-    : `ok (bash -n ${result.shellChecked}, Python ${result.pythonChecked})`;
-  const open = [...new Set(result.unchecked.map((item) => item.where))];
+    : open.length ? `teilweise geprüft ${counts}` : `ok ${counts}`;
   return open.length ? `${head}; nicht geprüft: ${open.slice(0, 4).join(", ")}${open.length > 4 ? ` (+${open.length - 4})` : ""}` : head;
 }

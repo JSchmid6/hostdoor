@@ -1,4 +1,6 @@
-import { readFileSync } from "node:fs";
+import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
 import { describe, expect, it } from "vitest";
 
 import { classifyHostRunFocus, type HostRunManifest } from "../src/host-run.js";
@@ -130,7 +132,59 @@ describe("syntax test: what cannot be checked is named, never ok", () => {
     expect(result.shellChecked).toBe(1);
     expect(result.pythonChecked).toBe(0);
     expect(result.unchecked).toEqual([{ where: "S1 (inline)", reason: expect.stringContaining("python3 not usable on the API host") }]);
-    expect(syntaxSummary(result)).toBe("ok (bash -n 1, Python 0); nicht geprüft: S1 (inline)");
+    expect(syntaxSummary(result)).toBe("teilweise geprüft (bash -n 1, Python 0); nicht geprüft: S1 (inline)");
+  });
+
+  // H3 (t_913be6c4): these were silently "ok" before.
+  it("a command name from an expansion, bash -c or eval with shell text built at run time: not checked", async () => {
+    const cases: Array<[string, RegExp]> = [
+      ["PY=python3; $PY -c 'x = = 1'", /^command named through a shell expansion \(\$PY\)/],
+      ["\"${PYTHON:-python3}\" -c 'print(1)'", /^command named through a shell expansion \(\$\{PYTHON:-python3\}\)/],
+      ["timeout 5 \"$PY\" -c 'x = = 1'", /^command named through a shell expansion \(\$PY\)/],
+      ["CMD=\"python3 -c 'x = = 1'\"; bash -c \"$CMD\"", /^bash -c runs shell text built at run time/],
+      ["C=\"python3 -c 'x = = 1'\"; eval \"$C\"", /^eval runs shell text built at run time/],
+    ];
+    for (const [run, reason] of cases) {
+      const found = shellPython(run);
+      expect(found.snippets, run).toEqual([]);
+      expect(found.unchecked, run).toEqual([expect.stringMatching(reason)]);
+    }
+    const result = await checkHostRunSyntax(manifest(cases.map(([run], index) => ({ name: `case ${index + 1}`, run }))));
+    expect(result.errors).toEqual([]);
+    expect(result.unchecked).toHaveLength(cases.length);
+    expect(syntaxSummary(result)).toMatch(/^teilweise geprüft \(bash -n 5, Python 0\); nicht geprüft: S1 \(case 1\)/);
+    // Static forms are still checked as before.
+    expect(shellPython("bash -c \"python3 -c 'x = 1'\"; eval 'echo hi'")).toEqual({ snippets: [{ via: "python3 -c", code: "x = 1" }], unchecked: [] });
+  });
+});
+
+describe("syntax test: bash -n like the helper's shell (H2, H9, t_913be6c4)", () => {
+  it("accepts an extglob pattern after the plan's own shopt -s extglob, as the real run does", async () => {
+    const run = "shopt -s extglob\nls -d /etc/!(nonexistent)";
+    expect(await bashSyntaxError(run, DEFAULT_SYNTAX_TOOLS)).toBeNull();
+    const result = await checkHostRunSyntax(manifest([{ name: "extglob", run }]));
+    expect(result).toMatchObject({ errors: [], unchecked: [], shellChecked: 1 });
+    expect(syntaxSummary(result)).toBe("ok (bash -n 1, Python 0)");
+    // A real shell error is still found with extglob on.
+    expect(await bashSyntaxError("ls !(x\n", DEFAULT_SYNTAX_TOOLS)).toMatchObject({ line: expect.any(Number) });
+  });
+
+  it("calls bash with --noprofile --norc -O extglob -n and only LANG=C.UTF-8 in the environment", async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "syntax-bash-"));
+    try {
+      const fake = path.join(dir, "bash");
+      writeFileSync(fake, "#!/bin/sh\nprintf 'bash: line 1: args=%s env=%s\\n' \"$*\" \"$(/usr/bin/env | /usr/bin/sort | /usr/bin/tr '\\n' ' ')\" >&2\nexit 2\n");
+      chmodSync(fake, 0o755);
+      const result = await bashSyntaxError("true", { ...DEFAULT_SYNTAX_TOOLS, bash: fake });
+      expect(result).toMatchObject({ line: 1 });
+      const message = (result as { message: string }).message;
+      expect(message).toContain("args=--noprofile --norc -O extglob -n ");
+      // sh may add PWD (and similar) itself; nothing of the API's environment arrives.
+      const env = message.slice(message.indexOf("env=") + 4).trim().split(" ").filter((entry) => !/^(?:PWD|SHLVL|_|OLDPWD)=/.test(entry));
+      expect(env).toEqual(["LANG=C.UTF-8"]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
 
