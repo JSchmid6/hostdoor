@@ -132,6 +132,7 @@ import {
   type ReviewedFile,
 } from "./host-run.js";
 import { forgejoApiFetch, loadHostRunPackage, type ForgejoFetch, type PackageSource } from "./host-run-package.js";
+import { checkHostRunSyntax, hostRunPlanPreview, syntaxFindingText } from "./host-run-syntax.js";
 import { createTelegramApproval, telegramBotCall, type TelegramCall } from "./telegram-approval.js";
 
 interface AppOptions {
@@ -193,6 +194,11 @@ interface LoginAttemptState {
 // Türsteher und Riegel geprüft haben, zu alt — dann wird neu bestellt.
 export const REACTIVATION_MAX_COUNT = 3;
 export const REACTIVATION_MAX_AGE_HOURS = 72;
+// Abstimmung mit James vor dem Türsteher (COCKPIT_PLAN_REVIEW, Karte
+// t_24e34c29): höchstens so viele Runden je Vorgang (breakerKey) innerhalb von
+// REACTIVATION_MAX_AGE_HOURS; nach der letzten Absage entscheidet Jochen.
+export const PLAN_REVIEW_MAX_ROUNDS = 2;
+const PLAN_REVIEW_ANSWERS = new Set(["passt", "nachschaerfen", "so_nicht"]);
 
 const MAX_LOGIN_ATTEMPTS = 5;
 const LOGIN_WINDOW_MS = 10 * 60 * 1000;
@@ -320,6 +326,11 @@ interface ChangeRequest extends ResearchRequest {
   breakerKey?: string;
   // Der Operator hat genau diesen Job trotz offenem Breaker freigegeben.
   breakerOverride?: { at: string; actorId: string; reason: string };
+  // Abstimmung mit James vor dem Türsteher bestellt (nur mit COCKPIT_PLAN_REVIEW=on).
+  planReview?: true;
+  // James hat "passt" gesagt: der Job geht ohne erneute Abstimmung zum Türsteher.
+  // Keine Freigabe — Envelope, Policy und Riegel bleiben, wie sie sind.
+  planReviewPassed?: { at: string; actorId: string; round: number };
 }
 
 type JobSession = NonNullable<ReturnType<CockpitDatabase["getSessionRuntimeTargetForActor"]>>;
@@ -336,7 +347,7 @@ interface JobRestart {
 // waiting_for_host: Der Job wartet auf den Platz am Host, gestartet ist nichts.
 const REPLANNABLE_PHASES = new Set(["queued", "planning", "reviewing", "waiting_for_host"]);
 // Endstände ohne Lauf auf dem Host, aus denen James einen eigenen Job zurückziehen darf.
-const WITHDRAWABLE_STATUSES = new Set(["pending", "pending_approval", "blocked_user_approval", "blocked_policy", "blocked_prerequisite", "blocked_runner_busy"]);
+const WITHDRAWABLE_STATUSES = new Set(["pending", "pending_approval", "blocked_user_approval", "blocked_plan_review", "blocked_policy", "blocked_prerequisite", "blocked_runner_busy"]);
 // A job is planned again at most this often; after that it fails with the reason.
 const MAX_JOB_REPLANS = 2;
 // A job whose last progress is older than this is not planned again: whoever
@@ -1652,13 +1663,16 @@ export async function createApp(options: AppOptions = {}) {
   const app = Fastify({ logger: false }) as FastifyInstance & {
     processDueScheduledRunbooks?: () => Promise<void>;
     telegramApprovalTick?: () => Promise<void>;
+    expireDuePlanReviews?: () => void;
   };
 
   const schedulerInterval = setInterval(() => {
     void processDueScheduledRunbooks();
+    expireDuePlanReviews();
   }, 30_000);
 
   app.processDueScheduledRunbooks = processDueScheduledRunbooks;
+  app.expireDuePlanReviews = expireDuePlanReviews;
 
   // Jochens Ja per Telegram für Klasse A (card t_1e9bc441): workshop runs on
   // box, reviewed self-updates on VPS and Lab0 (card t_efc1d03e); only with a
@@ -2696,7 +2710,9 @@ export async function createApp(options: AppOptions = {}) {
     // aus einem mitgegebenen älteren output-Stand: Sie gehört zu genau einem
     // Prüfstand, explainForOperator schreibt sie für den neuen Stand neu
     // (Zweitprüfung t_b73103ef B1: sonst trug eine Neuplanung die alte Karte weiter).
-    const carried = Object.fromEntries(["request", "restarts", "executionStartedAt", "hostRunQueue"].filter((key) => key in previous).map((key) => [key, previous[key]]));
+    // syntaxCheck/planPreview/planReview (nur mit COCKPIT_PLAN_REVIEW=on) gehören
+    // zum Manifest des Jobs und bleiben über alle späteren Stände sichtbar.
+    const carried = Object.fromEntries(["request", "restarts", "executionStartedAt", "hostRunQueue", "syntaxCheck", "planPreview", "planReview"].filter((key) => key in previous).map((key) => [key, previous[key]]));
     const engines = Object.fromEntries(["agentEngine", "notbetrieb"].filter((key) => key in previous).map((key) => [key, previous[key]]));
     const { agentEngine: _staleEngine, notbetrieb: _staleNotbetrieb, decisionCard: _staleCard, ...fresh } = extra;
     const output: Record<string, unknown> = { ...carried, ...fresh, ...engines, explanation: detail };
@@ -2791,6 +2807,101 @@ export async function createApp(options: AppOptions = {}) {
     }
   }
 
+  // Abgelehnte Runden der Abstimmung je Vorgang (wie der Circuit Breaker nach
+  // breakerKey), im Fenster REACTIVATION_MAX_AGE_HOURS.
+  function planReviewRejections(breakerKey: string): number {
+    const since = new Date(Date.now() - REACTIVATION_MAX_AGE_HOURS * 3_600_000).toISOString();
+    return database.listAuditsSince("hermes.host_run.plan_review", since, 1000)
+      .filter((audit) => audit.details.breakerKey === breakerKey && audit.details.answer !== "passt").length;
+  }
+
+  // Syntaxtest und Plan-Vorschau für jedes host-run-Manifest, dann (nur mit
+  // planReview in der Bestellung) die Abstimmung. Gibt die Ablage für den Job
+  // zurück, oder null, wenn der Job hier endet bzw. wartet. Nichts davon ist
+  // eine Freigabe: Türsteher, Policy, Riegel und Envelope folgen unverändert.
+  async function planReviewGate(
+    jobId: string, intent: string, request: ChangeRequest, hostRun: HostRunManifest,
+    stored: Record<string, unknown>, proposalStep: string,
+  ): Promise<Record<string, unknown> | null> {
+    const syntaxCheck = await checkHostRunSyntax(hostRun);
+    const planPreview = hostRunPlanPreview(hostRun, syntaxCheck, classifyHostRunFocus(hostRun));
+    const previewEvidence = planPreview.map((line) => `Plan-Vorschau: ${line}`);
+    const gate = { syntaxCheck, planPreview };
+    const stop = (action: string, reason: string, details: Record<string, unknown>, neededToContinue: string[], recommendedAction: string) => {
+      // blocked_prerequisite über updateHermesJob: auf dem Host lief nichts,
+      // das zählt nicht zum Circuit Breaker.
+      updateHermesJob(jobId, "blocked_prerequisite", explanation({
+        phase: "finished", intent, reason, completed: [proposalStep, "Manifest syntax test", "Plan preview"],
+        evidence: [...syntaxCheck.errors.map(syntaxFindingText), ...previewEvidence], neededToContinue, recommendedAction,
+      }), { ...stored, ...gate });
+      database.createAudit({ actorId: null, action, targetType: "job", targetId: jobId, details });
+      return null;
+    };
+    if (syntaxCheck.errors.length > 0) {
+      const more = syntaxCheck.errors.length > 1 ? ` (and ${syntaxCheck.errors.length - 1} more)` : "";
+      return stop("hermes.host_run.syntax_failed", `Manifest syntax test failed: ${syntaxFindingText(syntaxCheck.errors[0])}${more}`,
+        { errors: syntaxCheck.errors, unchecked: syntaxCheck.unchecked.length },
+        ["Fix the named step and line of the manifest and order again; nothing ran and no model was asked."],
+        "Correct the manifest (a script file instead of a long one-liner) and submit a new job.");
+    }
+    // planReview kommt hier nur mit einem Manifest aus dem Intent an (runChangeJob).
+    if (!request.planReview || request.planReviewPassed) return gate;
+    const breakerKey = request.breakerKey ?? breakerKeyFor(request.operation, intent);
+    const rejected = planReviewRejections(breakerKey);
+    if (rejected >= PLAN_REVIEW_MAX_ROUNDS) {
+      return stop("hermes.host_run.plan_review_exhausted",
+        `Plan review for ${breakerKey} already refused ${rejected} times (at most ${PLAN_REVIEW_MAX_ROUNDS} rounds); no further vote is offered, the case is the operator's.`,
+        { breakerKey, rejected, maxRounds: PLAN_REVIEW_MAX_ROUNDS },
+        ["Bring the case to the operator (Jochen); nothing ran."], "Ask the operator how to proceed with this operation.");
+    }
+    const round = rejected + 1;
+    const expiresAt = new Date(Date.now() + config.approvalTtlMinutes * 60_000).toISOString();
+    const planReview = { round, maxRounds: PLAN_REVIEW_MAX_ROUNDS, breakerKey, expiresAt, manifestHash: hostRunManifestHash(hostRun) };
+    updateHermesJob(jobId, "blocked_plan_review", explanation({
+      phase: "reviewing", intent,
+      reason: `Plan review round ${round} of ${PLAN_REVIEW_MAX_ROUNDS}: the orderer answers passt, nachschaerfen or so_nicht (POST /api/hermes/jobs/${jobId}/plan-review) before ${expiresAt}.`,
+      completed: [proposalStep, "Manifest syntax test", "Plan preview"],
+      evidence: previewEvidence,
+      neededToContinue: ["The orderer answers the plan review; without an answer before expiresAt the job lapses and nothing runs."],
+      recommendedAction: "Read the plan preview: passt continues to the doorkeeper (no approval), nachschaerfen or so_nicht end this job.",
+    }), { ...stored, ...gate, planReview });
+    database.createAudit({ actorId: null, action: "hermes.host_run.plan_review_requested", targetType: "job", targetId: jobId, details: { round, breakerKey, expiresAt } });
+    return null;
+  }
+
+  // Ohne Antwort bis expiresAt verfällt der Job: zurückgezogen, nichts lief.
+  function lapsePlanReview(job: JobRecord): JobRecord {
+    const output = job.output || {};
+    const at = new Date().toISOString();
+    const reason = "plan review expired without an answer";
+    const updated = database.updateJob(job.id, {
+      status: "withdrawn", completedAt: at,
+      output: {
+        ...output, planReview: { ...(output.planReview as Record<string, unknown>), expired: true },
+        withdrawal: { at, actorId: null, actorName: null, reason, previousStatus: job.status, previousPhase: "reviewing" },
+        explanation: explanation({
+          phase: "finished", intent: jobIntent(job), reason: `Withdrawn: ${reason}.`,
+          completed: ((output.explanation as Record<string, unknown> | undefined)?.completed as string[] | undefined) ?? [],
+          recommendedAction: "Nothing ran on the host. Order a new job if the change is still needed.",
+        }),
+      },
+    });
+    database.createAudit({ actorId: null, action: "hermes.host_run.plan_review_expired", targetType: "job", targetId: job.id, details: { ...(output.planReview as Record<string, unknown>) } });
+    return updated;
+  }
+
+  // Im Takt des Schedulers: wartende Abstimmungen über ihrer Frist verfallen.
+  function expireDuePlanReviews(): void {
+    for (const job of database.listJobsByStatus("hermes-change", "blocked_plan_review")) {
+      if (planReviewExpired(job)) lapsePlanReview(job);
+    }
+  }
+
+  function planReviewExpired(job: JobRecord): boolean {
+    const expiresAt = Date.parse(String((job.output?.planReview as Record<string, unknown> | undefined)?.expiresAt ?? ""));
+    return !(Date.now() <= expiresAt);
+  }
+
   // The change pipeline. The endpoint starts it; after an API restart the
   // recovery below starts it again for a job that had not reached execution
   // (planning and review run nothing on the host), from the request recorded
@@ -2851,6 +2962,15 @@ export async function createApp(options: AppOptions = {}) {
       // is then the intent's manifest itself, rendered as it runs; doorkeeper,
       // policy, envelope, net and verifier take it exactly as before.
       const intentHostRun = intentHostRunManifest(intent);
+      // Abstimmung nur über ein Manifest aus dem Intent: ein Planer-Plan entstünde
+      // nach "passt" neu und könnte ein anderer sein. Stopp vor dem Planer.
+      if (config.planReview && request.planReview && !request.planReviewPassed && !intentHostRun) {
+        updateHermesJob(job.id, "blocked_prerequisite", explanation({
+          phase: "finished", intent, reason: "The plan review needs the host-run manifest in the trusted intent; a planner's plan is not put to a vote.",
+          neededToContinue: ["Order again with the manifest in the intent, or without planReview."], recommendedAction: "Put the host-run manifest into the intent.",
+        }));
+        return;
+      }
       const planner = findAgent("planner-agent", "opencode");
       if (!planner) throw new Error("planner not available");
       let planText: string;
@@ -2880,6 +3000,16 @@ export async function createApp(options: AppOptions = {}) {
       const hostRun = intentHostRun ?? parseHostRunManifest(planText);
       const intentHostRunNote = intentHostRun ? "host-run manifest taken from the trusted intent; planner skipped (the intent's manifest is the plan)" : null;
       if (manifest && hostRun) throw new Error("the plan carries a capability manifest and a host-run manifest; one door per job");
+      // Syntaxtest, Plan-Vorschau und Abstimmung (COCKPIT_PLAN_REVIEW=on, Karte
+      // t_24e34c29): vor dem Türsteher, damit ein kaputtes oder verworfenes
+      // Manifest keinen Modelllauf kostet. Aus: dieser Block entfällt ganz.
+      let planGate: Record<string, unknown> = {};
+      if (hostRun && config.planReview) {
+        const gate = await planReviewGate(job.id, intent, request, hostRun, { plan: planText, proposalPath, hostRun }, proposalStep);
+        if (!gate) return;
+        planGate = gate;
+      }
+      const previewEvidence = Array.isArray(planGate.planPreview) ? (planGate.planPreview as string[]).map((line) => `Plan-Vorschau: ${line}`) : [];
       const updateTargets = manifest || hostRun ? [] : reviewedUpdateTargets(planText);
       let updateReview: Awaited<ReturnType<typeof reviewSelfUpdates>> | null = null;
       if (updateTargets.length > 0) {
@@ -2894,8 +3024,8 @@ export async function createApp(options: AppOptions = {}) {
 
       updateHermesJob(job.id, "running", explanation({
         phase: "reviewing", intent, reason: "Independent safety review and hard-boundary policy are evaluating the proposal.",
-        completed: [proposalStep, ...(updateReview ? ["Pre-install code review"] : [])], evidence: [proposalPath],
-      }), { plan: planText, proposalPath, ...reviewRecord });
+        completed: [proposalStep, ...(updateReview ? ["Pre-install code review"] : [])], evidence: [proposalPath, ...previewEvidence],
+      }), { plan: planText, proposalPath, ...reviewRecord, ...planGate });
       // The general host door has its own doorkeeper (host-run.ts): the
       // deterministic hits are its focus, and only its evidenced findings —
       // or an incomplete review — keep the run from starting. The other doors
@@ -3520,6 +3650,81 @@ export async function createApp(options: AppOptions = {}) {
     return { job: updated };
   });
 
+  // Abstimmung über die Plan-Vorschau (COCKPIT_PLAN_REVIEW, Karte t_24e34c29):
+  // Der Besteller antwortet passt, nachschaerfen oder so_nicht. "passt" ist
+  // keine Freigabe: kein approval, kein operatorApproved; der Job läuft zum
+  // Türsteher wie ohne Abstimmung. nachschaerfen/so_nicht ziehen ihn zurück;
+  // das Manifest wird nie aus der Antwort übernommen (host-run.md §5), James
+  // bestellt neu. Nur das Automation-Konto, das bestellt hat; Admin 403.
+  app.post("/api/hermes/jobs/:jobId/plan-review", async (request, reply) => {
+    const actor = await requireActor(request, reply, database);
+    if (!actor) return;
+    if (actor.role !== "automation") return reply.code(403).send({ message: "only the ordering automation account answers its plan review; the operator decides through the approval route" });
+    const { jobId } = request.params as { jobId: string };
+    const body = (request.body || {}) as { antwort?: unknown; text?: unknown };
+    if (typeof body.antwort !== "string" || !PLAN_REVIEW_ANSWERS.has(body.antwort)) {
+      return reply.code(400).send({ message: "field antwort: expected passt, nachschaerfen or so_nicht", field: "antwort" });
+    }
+    if (body.text !== undefined && typeof body.text !== "string") return reply.code(400).send({ message: "field text: expected a string", field: "text" });
+    const answer = body.antwort;
+    const text = typeof body.text === "string" ? body.text.trim().slice(0, 500) : "";
+    const job = database.getJob(jobId);
+    if (!job || job.subjectId !== "hermes-change") return reply.code(404).send({ message: "job not found" });
+    const ownerId = database.getJobOwnerId(jobId);
+    if (ownerId !== actor.id) {
+      database.createAudit({ actorId: actor.id, action: "hermes.host_run.plan_review_refused", targetType: "job", targetId: jobId, details: { reason: "foreign job" } });
+      return reply.code(403).send({ message: "only the job's own orderer answers its plan review" });
+    }
+    const planReview = job.output?.planReview as Record<string, unknown> | undefined;
+    if (job.status !== "blocked_plan_review" || !planReview) {
+      return reply.code(409).send({ message: "job is not awaiting a plan review", status: job.status });
+    }
+    if (planReviewExpired(job)) {
+      const lapsed = lapsePlanReview(job);
+      return reply.code(409).send({ message: "the plan review window expired; the job lapsed and nothing ran", job: lapsed });
+    }
+    const request0 = job.output?.request as ChangeRequest | undefined;
+    const session = job.sessionId ? database.getSessionRuntimeTargetForActor(job.sessionId, actor.id) : null;
+    if (answer === "passt" && (!request0 || typeof request0.intent !== "string" || !Array.isArray(request0.evidence) || !session)) {
+      return reply.code(409).send({ message: "the job has no recorded request or session to continue; order it again" });
+    }
+    // Ab hier kein await: eine zweite Antwort findet den Job nicht mehr wartend.
+    const at = new Date().toISOString();
+    const round = Number(planReview.round) || 1;
+    const answered = { ...planReview, answer, ...(text ? { text } : {}), answeredAt: at, actorId: actor.id };
+    database.createAudit({
+      actorId: actor.id, action: "hermes.host_run.plan_review", targetType: "job", targetId: job.id,
+      details: { answer, round, breakerKey: planReview.breakerKey ?? null, ...(text ? { text } : {}) },
+    });
+    const intent = jobIntent(job);
+    if (answer !== "passt") {
+      const reason = `plan review: ${answer}${text ? `: ${text}` : ""}`;
+      const withdrawn = database.updateJob(job.id, {
+        status: "withdrawn", completedAt: at,
+        output: {
+          ...job.output, planReview: answered,
+          withdrawal: { at, actorId: actor.id, actorName: actor.username, reason, previousStatus: job.status, previousPhase: "reviewing" },
+          explanation: explanation({
+            phase: "finished", intent, reason: `Withdrawn by its orderer after the plan review (${answer}, round ${round} of ${PLAN_REVIEW_MAX_ROUNDS}).`,
+            completed: ((job.output?.explanation as Record<string, unknown> | undefined)?.completed as string[] | undefined) ?? [],
+            recommendedAction: round >= PLAN_REVIEW_MAX_ROUNDS
+              ? "Nothing ran. This was the last plan review round for this operation; the case is the operator's."
+              : "Nothing ran on the host. Order a revised job (next round) if the change is still needed.",
+          }),
+        },
+      });
+      return { job: withdrawn };
+    }
+    const passed: ChangeRequest = { ...request0!, planReviewPassed: { at, actorId: actor.id, round } };
+    const queued = updateHermesJob(job.id, "running", explanation({
+      phase: "queued", intent,
+      reason: "The orderer confirmed the plan preview (passt, no approval); the doorkeeper reviews the plan as usual.",
+      completed: ["Manifest syntax test", "Plan preview", "Plan review"],
+    }), { request: passed, planReview: answered });
+    void runChangeJob(queued, actor, session!, passed);
+    return reply.code(202).send({ job: queued, message: "Plan review recorded (passt); the doorkeeper reviews the plan now. Poll the job endpoint." });
+  });
+
   app.get("/api/pipeline/health", async (request, reply) => {
     const actor = await requireActor(request, reply, database);
     if (!actor) return;
@@ -3923,7 +4128,7 @@ Follow these rules:
   app.post("/api/hermes/runbook", async (request, reply) => {
     const actor = await requireActor(request, reply, database);
     if (!actor) return;
-    const body = (request.body || {}) as { prompt?: string; intent?: string; evidence?: unknown; allowedCapabilities?: unknown; sessionId?: string; timeoutMs?: number; execute?: boolean; operation?: unknown };
+    const body = (request.body || {}) as { prompt?: string; intent?: string; evidence?: unknown; allowedCapabilities?: unknown; sessionId?: string; timeoutMs?: number; execute?: boolean; operation?: unknown; planReview?: unknown };
     const requestedIntent = (body.intent || body.prompt || "").trim();
     if (requestedIntent.length < 10) {
       return reply.code(400).send({ message: "intent or prompt is required (min 10 chars)" });
@@ -3933,6 +4138,17 @@ Follow these rules:
       return reply.code(400).send({ message: "field operation: expected 1-80 characters [A-Za-z0-9._:-], starting with a letter or digit (e.g. a kanban card id)", field: "operation" });
     }
     const operation = typeof body.operation === "string" ? body.operation : null;
+    // Abstimmung je Bestellung (Karte t_24e34c29): nur, wenn die Instanz sie
+    // anbietet, und nur mit Vorgang — die Runden zählen je Vorgang.
+    if (body.planReview !== undefined && typeof body.planReview !== "boolean") {
+      return reply.code(400).send({ message: "field planReview: expected true or false", field: "planReview" });
+    }
+    if (body.planReview === true && !config.planReview) {
+      return reply.code(400).send({ message: "field planReview: the plan review is switched off on this instance (COCKPIT_PLAN_REVIEW)", field: "planReview" });
+    }
+    if (body.planReview === true && !operation) {
+      return reply.code(400).send({ message: "field planReview: needs operation (the plan review rounds are counted per operation)", field: "operation" });
+    }
     const waitMs = Math.min(Math.max(body.timeoutMs ?? 50_000, 0), 55_000);
     const shouldExecute = body.execute !== false;
     let createdSession = false;
@@ -3953,6 +4169,7 @@ Follow these rules:
       intent, evidence: normalizeEvidence(body.evidence), allowedCapabilities: normalizeAllowedCapabilities(body.allowedCapabilities),
       execute: shouldExecute, ownedSession: createdSession,
       operation, breakerKey: breakerKeyFor(operation, intent),
+      ...(body.planReview === true ? { planReview: true as const } : {}),
     };
     const job = database.createJob({
       sessionId: session.id, kind: "runbook", subjectId: "hermes-change",
@@ -4774,7 +4991,7 @@ Follow these rules:
     const blockedAnyway = new Set<string>(["blocked_prerequisite", "blocked_policy", "withdrawn"]);
     const reviewFindings = ([
       "blocked_prerequisite", "blocked_policy", "withdrawn", "pending", "pending_approval", "running", "completed", "blocked_user_approval",
-      "blocked_runner_busy", "failed_execution", "failed_verification", "rollback_completed", "rejected", "failed",
+      "blocked_runner_busy", "blocked_plan_review", "failed_execution", "failed_verification", "rollback_completed", "rejected", "failed",
     ] as const)
       .flatMap((status) => database.listJobsByStatus("hermes-change", status))
       .filter((job) => visible(job.id) && Date.parse(job.updatedAt) >= now - 7 * 24 * 3_600_000)

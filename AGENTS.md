@@ -168,7 +168,9 @@ Bare-metal Ubuntu VPS running:
   (`last_run_target`, from `/var/lib/wireguard-ops-cockpit/borg/nacht.env`); the 30 h return path counts
   the freshest available target. A monthly `cockpit-borg-ausweichprobe.timer` checks and probes the box.
   ssh to both targets has short limits (`/etc/ssh/ssh_config.d/cockpit-borg-ziele.conf`). The box quota
-  is `NOTKOPIE_QUOTA_BYTES` in the helper and `--storage-quota 900G` on the box's `authorized_keys` line.
+  is `NOTKOPIE_QUOTA_BYTES=966367641600` in the helper and the same byte count, `--storage-quota 966367641600`,
+  on the box's `authorized_keys` line — never a size with a suffix (borg reads `900G` as 900·10⁹ bytes =
+  838 GiB; `doc/setup/ausweichziel.md`, „Falle Einheit“).
 - Retention lives on Lab0, not here (`doc/setup/borg-retention.md`): the VPS key is
   append-only there and borgmatic here only creates and checks. Lab0's
   `cockpit-borg-retention.timer` prunes the `vmd61162-*` series by the retention set in the
