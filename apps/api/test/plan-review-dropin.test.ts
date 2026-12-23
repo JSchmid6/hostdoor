@@ -15,12 +15,24 @@ const DROPIN = "deploy/systemd/wireguard-ops-cockpit-api-plan-review.conf";
 const TARGET = "wireguard-ops-cockpit-api\\.service\\.d/zz-plan-review\\.conf";
 const read = (path: string) => readFileSync(join(REPO, path), "utf8");
 const codeLines = (text: string) => text.split("\n").map((line) => line.trim()).filter((line) => line && !line.startsWith("#"));
+const ACTIVE_LINE = /^\s*(export\s+)?COCKPIT_PLAN_REVIEW\s*=/m;
+// Jede Env-Datei, die ein Deploy mitbringt (z. B. deploy/{vps,lab0,box}/instance-role.env,
+// EnvironmentFile der API-Unit), rekursiv statt als Liste von Hand: eine neue Datei ist
+// damit ohne Teständerung erfasst.
+const deployEnvFiles = () => (readdirSync(join(REPO, "deploy"), { recursive: true }) as string[])
+  .filter((name) => name.endsWith(".env")).map((name) => `deploy/${name}`).sort();
 
 describe("plan-review switch from the API drop-in", () => {
   it("leaves no active COCKPIT_PLAN_REVIEW line in the env examples", () => {
     for (const example of [".env.example", ".env.vps.example"]) {
-      expect(read(example), example).not.toMatch(/^\s*(export\s+)?COCKPIT_PLAN_REVIEW\s*=/m);
+      expect(read(example), example).not.toMatch(ACTIVE_LINE);
     }
+  });
+
+  it("leaves no active COCKPIT_PLAN_REVIEW line in any env file the deploys install", () => {
+    const files = deployEnvFiles();
+    expect(files).toEqual(expect.arrayContaining(["deploy/lab0/instance-role.env", "deploy/vps/instance-role.env"]));
+    for (const file of files) expect(read(file), file).not.toMatch(ACTIVE_LINE);
   });
 
   it("never names the variable in a deploy script or another unit file", () => {
@@ -40,6 +52,11 @@ describe("plan-review switch from the API drop-in", () => {
     expect(read("deploy/vps/vps-cockpit-deploy.sh")).toMatch(
       new RegExp(`^\\s*"${DROPIN}\\|\\$UNITS/${TARGET}\\|644"$`, "m"));
     // Lab0 und Box fahren dasselbe Skript; Blöcke nur für lab0 fehlen auf der Box.
+    // Grenze dieses Filters: er streicht nur Blöcke, die mit genau
+    // `if [ "$COCKPIT_ROLE" = "lab0" ]; then` ab Spalte 0 beginnen und am ersten `fi` ab
+    // Spalte 0 enden. Eingerückte, anders geschriebene (`==`, `[[ ]]`, `case`) oder
+    // verschachtelte Rollen-Bedingungen erkennt er nicht; liegt die Installation in so
+    // einem Block, bliebe dieser Fall grün, obwohl die Box das Drop-in nicht bekäme.
     const box = read("deploy/lab0/homeserver-cockpit-deploy.sh")
       .replace(/^if \[ "\$COCKPIT_ROLE" = "lab0" \]; then\n[\s\S]*?^fi\b[^\n]*\n/gm, "");
     expect(box).toMatch(new RegExp(

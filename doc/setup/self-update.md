@@ -892,7 +892,9 @@ GitLab rootless-DinD policy, the host door),
 the sudoers file (checked with `visudo -cf` before and `visudo -c` after), the
 four service units and the API's drop-ins `brokers.conf` and `zz-plan-review.conf`
 (`COCKPIT_PLAN_REVIEW`, `doc/setup/host-run.md` 2d; the way back is the value `off` in the
-file, never dropping the table line, which would leave the installed drop-in behind), the
+file, never dropping the table line, which would leave the installed drop-in behind; like every
+new table line it lands only with the second self-update after the merge, because the first one
+runs the installed old script), the
 email-archive auto-deploy
 service/timer, the
 self-update unit template, the web unit and this script, plus

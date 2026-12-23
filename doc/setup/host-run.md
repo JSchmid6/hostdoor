@@ -565,14 +565,19 @@ gilt nur für neu angelegte Konten).
   Selbst-Update (`self.update`) auf VPS, Lab0 und Box.
 - Vorrang: systemd lässt jeden Wert aus einer `EnvironmentFile=` der Unit ein `Environment=`
   überstimmen, gleich in welchem Drop-in (systemd.exec(5)). Die API-Unit liest
-  `/opt/wireguard-ops-cockpit/.env`, auf Lab0/Box zusätzlich `/etc/wireguard-ops-cockpit/api.env`
-  (`api-keys.conf`), dazu `instance-role.env`, `forgejo.env`, `telegram.env`. Kein Deploy und kein
+  `/opt/wireguard-ops-cockpit/.env`, `/etc/wireguard-ops-cockpit/api.env` über `api-keys.conf`
+  (auf Lab0/Box vom Deploy, auf dem VPS als Hand-Drop-in), dazu `instance-role.env`, `forgejo.env`, `telegram.env`. Kein Deploy und kein
   Helfer schreibt die Variable in eine davon, die Vorlagen `.env.example`/`.env.vps.example`
   enthalten nur einen Hinweis, keinen Wert (`apps/api/test/plan-review-dropin.test.ts` hält das fest).
 - Restrisiko: eine von Hand gepflegte Host-`.env`/`api.env` mit der Zeile überstimmt das Drop-in
   still. Geprüft wird das nicht durch Lesen dieser Dateien, sondern gemessen: **nach dem Ausrollen**
   `curl -s http://127.0.0.1:3001/api/health` (ohne Anmeldung; Lab0/Box auch über nginx) muss
-  `"security":{…,"planReview":"on",…}` zeigen. Zeigt es `off`, steht der Wert in einer Env-Datei —
+  `"security":{…,"planReview":"on",…}` zeigen — aber erst nach dem **zweiten** Selbst-Update mit
+  diesem Stand. Das erste Selbst-Update fährt noch das installierte, alte Deploy-Skript
+  (`cockpit-self-update-run` ruft das Skript unter `/usr/local/lib/wireguard-ops-cockpit`; die
+  VPS-Tabelle steht fest im Skript, das Lab0/Box-Skript ersetzt sich nur für den nächsten Lauf),
+  das die Zeile für das Drop-in nicht kennt: ein `off` direkt danach ist zu erwarten. Steht nach
+  dem zweiten Update (beliebiger späterer Commit) weiter `off`, steht der Wert in einer Env-Datei —
   das ist Jochens Hand-Eingriff, kein Host-Lauf.
 - Rückweg: den Wert im Drop-in auf `off` setzen und ausrollen (ein Commit). Die Datei **bleibt** in
   beiden Deploys: aus der Tabelle gestrichen, bliebe das installierte Drop-in auf dem Host stehen
@@ -1153,7 +1158,8 @@ hebt. Der Normalfall ist Durchlaufen. Das gilt für beide Prüfungen: den Türst
   angeboten; fremdes Konto, Admin, falscher Status; Fristablauf per Antwort und per Takt; ohne
   `operation`, Planer-Plan).
 - `apps/api/test/plan-review-dropin.test.ts` (Abschnitt 2d, Karte t_b1d32bef): keine aktive
-  `COCKPIT_PLAN_REVIEW`-Zeile in den `.env`-Vorlagen, die Variable in keinem Deploy-Skript und keiner
+  `COCKPIT_PLAN_REVIEW`-Zeile in den `.env`-Vorlagen und in keiner Datei `deploy/**/*.env` (rekursiv,
+  z. B. `instance-role.env`), die Variable in keinem Deploy-Skript und keiner
   anderen Unit, das Drop-in setzt genau `Environment=COCKPIT_PLAN_REVIEW=on|off` ohne
   `EnvironmentFile=`, beide Deploys installieren es als `…/wireguard-ops-cockpit-api.service.d/zz-plan-review.conf`
   (die Box mit demselben Skript); `apps/api/test/job-restart-recovery.test.ts`: `/api/health` meldet
