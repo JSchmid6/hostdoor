@@ -6,6 +6,10 @@ import { fileURLToPath } from "node:url";
 
 import { describe, expect, it } from "vitest";
 
+import { useHelperProcessTimeout } from "./zeitlimit.js";
+
+useHelperProcessTimeout();
+
 // Jeder relative Import eines installierten Helfers muss im selben Deploy
 // mitinstalliert werden (16.10.2026: Lab0 installierte cockpit-host-run ohne
 // cockpit-state-steps.mjs → ERR_MODULE_NOT_FOUND im Root-Helfer). Die Helfer

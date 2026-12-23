@@ -3,11 +3,14 @@ import { mkdtempSync, rmSync } from "node:fs";
 import net from "node:net";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { createApp } from "../src/app.js";
 import type { AppConfig } from "../src/config.js";
 import { CockpitDatabase } from "../src/db.js";
+import { useApiInstanceTimeout } from "./zeitlimit.js";
+
+useApiInstanceTimeout();
 
 // The change circuit breaker through the API (incident 22.10.2026, card
 // t_dc5c96c6): only real host failures count, per operation, with a higher
@@ -60,7 +63,17 @@ const hostRun = {
 };
 const plan = ["```host-run", JSON.stringify(hostRun), "```", "## Intent", "Keep the host's packages current."].join("\n");
 
-async function setup(overrides: Partial<AppConfig> = {}, slot: { pollMs?: number; waitMs?: number; brokerDoorkeeper?: boolean } = {}) {
+// clockMs: die Fälle mit Freigabefenster 1,2 s laufen auf einer Testuhr (nur
+// Date, Karte t_139daeea). Sie steht, bis der Host einen Start abweist; jede
+// Abweisung rückt sie um clockMs vor — ein Wartetakt. Auf der Wanduhr fraßen
+// Planung und Prüfung unter Last das Fenster schon vor dem ersten Start, und die
+// letzte Verlängerung bis genau notAfter verfiel auf dem Weg zum Broker
+// (failed_execution statt blocked_runner_busy).
+async function setup(overrides: Partial<AppConfig> = {}, slot: { pollMs?: number; waitMs?: number; brokerDoorkeeper?: boolean; clockMs?: number } = {}) {
+  if (slot.clockMs) {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    cleanup.push(() => { vi.useRealTimers(); });
+  }
   const dir = mkdtempSync(path.join(tmpdir(), "breaker-flow-"));
   cleanup.push(() => rmSync(dir, { recursive: true, force: true }));
   const seed = new CockpitDatabase(path.join(dir, "cockpit.sqlite"));
@@ -88,6 +101,7 @@ async function setup(overrides: Partial<AppConfig> = {}, slot: { pollMs?: number
     if (request.payload.action === "host.run" && !(Date.now() <= Date.parse(request.payload.envelope.expiresAt))) return { ok: false, error: "execution envelope expired" };
     if (request.payload.action === "host.run" && host.busy > 0) {
       host.busy -= 1;
+      if (slot.clockMs) vi.setSystemTime(Date.now() + slot.clockMs);
       // Wie der Executor-Broker: rc 75 des Helfers, stderr als Fehlertext.
       return { ok: false, error: host.busyMessage };
     }
@@ -387,7 +401,7 @@ describe("change circuit breaker through the API", () => {
 
   it("keeps a queued job's approval alive: the envelope gets a fresh expiry, same content", async () => {
     // Freigabefenster 1,2 s, Host 2 s belegt: Ohne neue Frist käme der Start zu spät.
-    const flow = await setup({ approvalTtlMinutes: 0.02 }, { pollMs: 100, waitMs: 60_000 });
+    const flow = await setup({ approvalTtlMinutes: 0.02 }, { pollMs: 100, waitMs: 60_000, clockMs: 100 });
     flow.host.status = "success";
     flow.host.busy = 20;
     const job = await flow.submit({ operation: "t_queue_extend" });
@@ -408,7 +422,7 @@ describe("change circuit breaker through the API", () => {
 
   it("keeps the operator's approval while the approved job waits for the host", async () => {
     // Vorfall 24.10.2026 (Job a6ffb1fb): freigegeben, dann hinter einem anderen Lauf verfallen.
-    const flow = await setup({ approvalTtlMinutes: 0.02 }, { pollMs: 100, waitMs: 60_000 });
+    const flow = await setup({ approvalTtlMinutes: 0.02 }, { pollMs: 100, waitMs: 60_000, clockMs: 100 });
     flow.host.plan = plan.replace('"risk":["contained"]', '"risk":["exposure"]');
     const blocked = await flow.submit({ operation: "t_queue_approved" });
     expect(blocked.status).toBe("blocked_user_approval");
@@ -441,7 +455,7 @@ describe("change circuit breaker through the API", () => {
   }, 15_000);
 
   it("waits in the queue no longer than its limit, even with fresh expiries", async () => {
-    const flow = await setup({ approvalTtlMinutes: 0.02 }, { pollMs: 50, waitMs: 1_500 });
+    const flow = await setup({ approvalTtlMinutes: 0.02 }, { pollMs: 50, waitMs: 1_500, clockMs: 50 });
     flow.host.busy = Number.POSITIVE_INFINITY;
     const started = Date.now();
     const job = await flow.submit({ operation: "t_queue_limit" });

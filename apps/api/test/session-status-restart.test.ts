@@ -8,6 +8,9 @@ import type { TmuxAdapter } from "@wireguard-ops-cockpit/tmux-adapter";
 import { createApp } from "../src/app.js";
 import type { AppConfig } from "../src/config.js";
 import { CockpitDatabase } from "../src/db.js";
+import { useApiInstanceTimeout } from "./zeitlimit.js";
+
+useApiInstanceTimeout();
 
 // 17.10.2026 (rollout t_d465b58e): the tmux server runs in the API's cgroup
 // (KillMode=control-group), so restarting the API ended every tmux session --

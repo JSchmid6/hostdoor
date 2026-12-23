@@ -11,6 +11,9 @@ import {
   shellPython,
   syntaxSummary,
 } from "../src/host-run-syntax.js";
+import { useHelperProcessTimeout } from "./zeitlimit.js";
+
+useHelperProcessTimeout();
 
 // The static syntax test before the doorkeeper (card t_24e34c29). Regression
 // case: job 803d78f3 (17.12.2026), step 1 ran `python3 -I -B -c "…\n…"` with a

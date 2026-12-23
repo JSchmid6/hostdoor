@@ -5,6 +5,10 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
+import { useHelperProcessTimeout } from "./zeitlimit.js";
+
+useHelperProcessTimeout();
+
 // Harness for Lab0's net of the general door (deploy/helpers/cockpit-host-snapshot).
 // The helper runs for real (python3, GNU tar); /etc is a fixture below the
 // harness root, dpkg-query and systemctl are stubs on PATH.

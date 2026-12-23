@@ -7,6 +7,9 @@ import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
 import { hostRunManifestHash, parseHostRunManifest } from "../src/host-run.js";
+import { useHelperProcessTimeout } from "./zeitlimit.js";
+
+useHelperProcessTimeout();
 
 // Harness for the root helper of the general door (deploy/helpers/cockpit-host-run).
 // The helper runs for real (same Node, real bash for the steps); systemd-run,
@@ -124,6 +127,8 @@ beforeEach(() => {
     `echo "apt-get $*" >> "${dir}/order.log"`,
     "case \"$*\" in *upgrade*)",
     `  sleep "$(cat "${dir}/apt-sleep" 2>/dev/null || echo 0)"`,
+    // Halte-Marker (Muster hold-check, PR #82): hält, bis der Test apt-hold löscht, höchstens 120 s.
+    `  n=0; while [ -e "${dir}/apt-hold" ] && [ $n -lt 1200 ]; do sleep 0.1; n=$((n+1)); done`,
     `  [ -e "${dir}/lock-state" ] && chmod 500 "${dir}/runs/job-1"`,
     `  [ -e "${dir}/apt-fail" ] && { echo 'E: Sub-process /usr/bin/dpkg returned an error code (1)' >&2; exit 100; }`,
     "  echo 'Setting up openssh-server' ;;",
@@ -1341,19 +1346,32 @@ describe("cockpit-host-run: state steps are never ended", () => {
   });
 
   it("reports the overrun while running and calls the operator at the hard cap — still without a kill", async () => {
-    writeFileSync(path.join(dir, "apt-sleep"), "6");
+    // Der Schritt hält, bis der Test ihn löst (statt fester 6 s gegen feste Wartezeiten
+    // im Test): Überlauf und Obergrenze werden abgewartet, nicht nach der Wanduhr erraten.
+    writeFileSync(path.join(dir, "apt-hold"), "");
     const child = spawn(process.execPath, [helper, "start"], { env: hookEnv({ HOST_RUN_HARD_CAP_SECONDS: "3" }), stdio: ["pipe", "ignore", "ignore"] });
+    const closed = new Promise((resolve) => child.on("close", resolve));
     child.stdin.end(request(stateManifest({ steps: [{ name: "upgrade", run: "apt-get upgrade -y", timeoutSeconds: 1 }] })));
-    const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
-    const live = () => JSON.parse(run(["status", "job-1"], "", { STUB_UNIT_STATE: "active" }).stdout).state;
-    await sleep(2000);
-    expect(live().attention).toMatchObject({ level: "overrun", step: 1, limitSeconds: 1, hardCapSeconds: 3 });
-    await sleep(2500);
-    const capped = live();
+    const live = () => {
+      const out = run(["status", "job-1"], "", { STUB_UNIT_STATE: "active" });
+      return out.code === 0 ? JSON.parse(out.stdout).state : null;
+    };
+    const waitFor = async (level: string) => {
+      const deadline = Date.now() + 20_000;
+      let state = live();
+      while (state?.attention?.level !== level && Date.now() < deadline) {
+        await new Promise((resolve) => setTimeout(resolve, 100));
+        state = live();
+      }
+      return state;
+    };
+    expect((await waitFor("overrun")).attention).toMatchObject({ level: "overrun", step: 1, limitSeconds: 1, hardCapSeconds: 3 });
+    const capped = await waitFor("operator");
     expect(capped.status).toBe("running");
     expect(capped.attention).toMatchObject({ level: "operator", step: 1 });
     expect(capped.attention.message).toContain("NOT ended");
-    await new Promise((resolve) => child.on("close", resolve));
+    rmSync(path.join(dir, "apt-hold"));
+    await closed;
     const { state, logTail } = status();
     expect(state.status).toBe("success");
     expect(state.steps[0]).toMatchObject({ status: "success", overrun: true, timedOut: false });

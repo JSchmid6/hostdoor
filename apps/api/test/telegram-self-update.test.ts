@@ -24,6 +24,9 @@ import {
   type UpdateReviewAnswer,
   type UpdateReviewOutcome,
 } from "../src/update-review.js";
+import { useApiInstanceTimeout } from "./zeitlimit.js";
+
+useApiInstanceTimeout();
 
 // Klasse A für Selbstupdates auf VPS und Lab0 (card t_efc1d03e): a self-update
 // whose every installed commit the Cockpit itself proved on GitHub to be the

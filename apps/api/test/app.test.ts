@@ -7,6 +7,9 @@ import { afterEach, describe, expect, it } from "vitest";
 import { createApp } from "../src/app.js";
 import type { AppConfig } from "../src/config.js";
 import type { SafetyReviewRunner } from "../src/safety-review.js";
+import { useApiInstanceTimeout } from "./zeitlimit.js";
+
+useApiInstanceTimeout();
 
 type TestApp = Awaited<ReturnType<typeof createApp>>;
 

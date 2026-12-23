@@ -3,6 +3,10 @@ import { fileURLToPath } from "node:url";
 
 import { describe, expect, it } from "vitest";
 
+import { useHelperProcessTimeout } from "./zeitlimit.js";
+
+useHelperProcessTimeout();
+
 // cockpit-self-update-run checks the web chain only when the instance's WireGuard
 // address is up. Lab0 is 10.0.0.5, box 10.0.0.6: the address comes from web_url.
 

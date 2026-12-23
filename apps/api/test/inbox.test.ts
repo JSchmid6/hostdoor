@@ -10,6 +10,9 @@ import type { AppConfig } from "../src/config.js";
 import { CockpitDatabase } from "../src/db.js";
 import { createExecutionEnvelope } from "../src/hermes-security.js";
 import { approvalCard, cardLink, hermesJobCard, jobFindings, oneSentence, retentionAnomalyCard, sortCards } from "../src/inbox.js";
+import { useApiInstanceTimeout } from "./zeitlimit.js";
+
+useApiInstanceTimeout();
 
 // "Wartet auf dich": die Karten lesen nur, was Job und Freigabe gespeichert
 // haben; entschieden wird über die bestehenden Wege. Geprüft wird, dass jede

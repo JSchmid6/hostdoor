@@ -9,6 +9,9 @@ import { createApp } from "../src/app.js";
 import type { AppConfig } from "../src/config.js";
 import { CockpitDatabase } from "../src/db.js";
 import { SECOND_REVIEW_REPOSITORY_PATH, type GithubFetch, type UpdateDiff } from "../src/update-review.js";
+import { useApiInstanceTimeout } from "./zeitlimit.js";
+
+useApiInstanceTimeout();
 
 // Staging through the Cockpit (card t_1606261a): a self-update whose material
 // no review can see completely, without a second review that covers it, gets

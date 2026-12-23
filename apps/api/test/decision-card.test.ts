@@ -8,6 +8,9 @@ import type { AppConfig } from "../src/config.js";
 import { CockpitDatabase } from "../src/db.js";
 import { buildDecisionCardPrompt, decisionBasis, parseDecisionCard, validDecisionCard } from "../src/decision-card.js";
 import { hermesJobCard, jobFindings } from "../src/inbox.js";
+import { useApiInstanceTimeout } from "./zeitlimit.js";
+
+useApiInstanceTimeout();
 
 // Die Entscheidungskarte (Karte t_b73103ef): der Erklärer formuliert die
 // Befunde nur um. Geprüft wird, dass kein Befund verschwindet — weder im
