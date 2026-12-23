@@ -6,6 +6,9 @@ import { afterEach, describe, expect, it } from "vitest";
 import { createApp } from "../src/app.js";
 import type { AppConfig } from "../src/config.js";
 import { CockpitDatabase } from "../src/db.js";
+import { useApiInstanceTimeout } from "./zeitlimit.js";
+
+useApiInstanceTimeout();
 
 // Zurueckziehen: James nimmt eine eigene Bestellung zurueck, solange auf dem Host
 // nichts gelaufen ist. Der sicherheitskritische Kern: Zurueckziehen ist keine

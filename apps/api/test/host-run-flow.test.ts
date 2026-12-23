@@ -13,6 +13,9 @@ import { hashCanonical } from "../src/hermes-security.js";
 import { hostRunManifestHash, parseHostRunManifest, type HostRunManifest } from "../src/host-run.js";
 import type { ForgejoFetch } from "../src/host-run-package.js";
 import { fakeForgejo, PACKAGE_COMMIT, PACKAGE_FILES } from "./fixtures/forgejo-package.js";
+import { useApiInstanceTimeout } from "./zeitlimit.js";
+
+useApiInstanceTimeout();
 
 // The general host door through the API: planner → doorkeeper → start or
 // operator. The planner and verifier answer from a fake agent broker, the

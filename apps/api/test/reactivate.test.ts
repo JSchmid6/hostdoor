@@ -11,6 +11,9 @@ import {
   approveExecutionEnvelope, createExecutionEnvelope, extendQueuedExecutionEnvelope, hashCanonical, renewExecutionEnvelope, verifyExecutionEnvelopeSignature,
   type ExecutionEnvelope,
 } from "../src/hermes-security.js";
+import { useApiInstanceTimeout } from "./zeitlimit.js";
+
+useApiInstanceTimeout();
 
 // Reaktivieren: Ein Job, der nur abgelaufen ist, bekommt eine neue Frist.
 // Der sicherheitskritische Kern: Reaktivieren gibt nie frei — der neue

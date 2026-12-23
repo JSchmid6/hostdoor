@@ -7,6 +7,9 @@ import { createApp } from "../src/app.js";
 import { parseRetentionReport, RETENTION_MARKER } from "../src/borg-retention.js";
 import type { AppConfig } from "../src/config.js";
 import { CockpitDatabase } from "../src/db.js";
+import { useApiInstanceTimeout } from "./zeitlimit.js";
+
+useApiInstanceTimeout();
 
 // Die Cockpit-Seite des Aufräum-Diensts: Grenzen, Freigabe, Audit. Der Helfer
 // ist ein Stub, der die Aufrufe mitschreibt und einen Zustand wie der echte

@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   AUTH_COOKIE,
   clearAuthCookie,
@@ -9,6 +9,9 @@ import {
   serializeAuthCookie,
   verifyPassword
 } from "../src/auth.js";
+
+// Echter Standardaufwand von scrypt, ohne das billigere Mock aus vitest-setup.ts.
+vi.unmock("node:crypto");
 
 describe("auth helpers", () => {
   it("hashes and verifies passwords safely", () => {

@@ -9,6 +9,9 @@ import { afterEach, describe, expect, it } from "vitest";
 import { createApp } from "../src/app.js";
 import type { AppConfig } from "../src/config.js";
 import { CockpitDatabase } from "../src/db.js";
+import { useApiInstanceTimeout } from "./zeitlimit.js";
+
+useApiInstanceTimeout();
 
 // 16.10.2026: a self-update activation restarted the API while job 946bd6ae
 // was planning. The promise carrying the job died with the process; the record

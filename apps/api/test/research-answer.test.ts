@@ -8,6 +8,9 @@ import type { TmuxAdapter } from "@wireguard-ops-cockpit/tmux-adapter";
 import { createApp } from "../src/app.js";
 import type { AppConfig } from "../src/config.js";
 import { CockpitDatabase } from "../src/db.js";
+import { useApiInstanceTimeout } from "./zeitlimit.js";
+
+useApiInstanceTimeout();
 
 // 14.11.2026 (card t_f7cc608e): a research answer without a "## " heading went
 // through the runner's line filter, which dropped every short line that did not

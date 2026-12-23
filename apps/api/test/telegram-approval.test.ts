@@ -12,6 +12,9 @@ import { loadConfig, type AppConfig } from "../src/config.js";
 import { CockpitDatabase } from "../src/db.js";
 import { hostRunReviewInstructions, parseHostRunReviewAnswer } from "../src/host-run.js";
 import { classAEligibility, telegramBotCall, TELEGRAM_WINDOW_MINUTES } from "../src/telegram-approval.js";
+import { useApiInstanceTimeout } from "./zeitlimit.js";
+
+useApiInstanceTimeout();
 
 // Jochens Ja per Telegram für Klasse A (card t_1e9bc441): the Cockpit offers a
 // stopped class-A run on box in its own Telegram chat and approves it on the

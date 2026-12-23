@@ -8,6 +8,9 @@ import Database from "better-sqlite3";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
 import { CockpitDatabase } from "../src/db.js";
+import { useHelperProcessTimeout } from "./zeitlimit.js";
+
+useHelperProcessTimeout();
 
 // deploy/helpers/cockpit-automation-token-seed: James' bearer on a fresh box.
 // Runs for real (python3, sqlite3) against a database the API itself created.

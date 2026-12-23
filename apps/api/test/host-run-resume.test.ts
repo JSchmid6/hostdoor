@@ -9,6 +9,9 @@ import { createApp } from "../src/app.js";
 import type { AppConfig } from "../src/config.js";
 import { CockpitDatabase } from "../src/db.js";
 import { parseHostRunManifest } from "../src/host-run.js";
+import { useApiInstanceTimeout } from "./zeitlimit.js";
+
+useApiInstanceTimeout();
 
 // A reboot step takes the API down with the host. The run goes on in its own
 // unit; after the restart the API must pick the job up from its record, follow

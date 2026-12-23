@@ -1,9 +1,17 @@
+import { fileURLToPath } from "node:url";
+
 import { defineConfig } from "vitest/config";
 
 export default defineConfig({
   test: {
     include: ["src/**/*.test.ts", "test/**/*.test.ts"],
     exclude: ["test/**/*.js", "test/**/*.d.ts", "dist/**"],
+    // Billigeres Passwort-Hashing in den Tests, Begründung in der Datei.
+    setupFiles: ["test/vitest-setup.ts"],
+    // Wie die CI (.github/workflows/ci.yml): Skripte aus diesem Checkout, nicht
+    // aus /opt/wireguard-ops-cockpit — sonst hängt safety-review.test.ts davon
+    // ab, ob auf dem Prüfhost ein Cockpit installiert ist.
+    env: { COCKPIT_REPO_ROOT: process.env.COCKPIT_REPO_ROOT ?? fileURLToPath(new URL("../..", import.meta.url)) },
     coverage: {
       provider: "v8",
       reporter: ["text-summary", "json-summary"],
