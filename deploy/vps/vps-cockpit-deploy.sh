@@ -20,7 +20,7 @@
 #     the table below — the complete set of root helpers the executor and the
 #     capability sandbox dispatch to, the sudoers file (visudo-checked), the four
 #     service units, the web unit, the host-run resume unit, the self-update unit template, self-update.env,
-#     the drop-ins (API brokers, and in the package's borgmatic.service.d the borg lock
+#     the drop-ins (API brokers and plan review, and in the package's borgmatic.service.d the borg lock
 #     barrier and the fallback target's ExecStart), the monthly probe of the fallback
 #     target (unit + timer, enabled), the ssh time limits for the borg targets in
 #     /etc/ssh/ssh_config.d (only when /etc/ssh/ssh_config includes that directory,
@@ -123,6 +123,9 @@ readonly TABLE=(
   "deploy/sudoers/cockpit-executor|$SUDOERS|440"
   "deploy/systemd/wireguard-ops-cockpit-api.service|$UNITS/wireguard-ops-cockpit-api.service|644"
   "deploy/systemd/wireguard-ops-cockpit-api-brokers.conf|$UNITS/wireguard-ops-cockpit-api.service.d/brokers.conf|644"
+  # Plan-Vorschau vor dem Türsteher (doc/setup/host-run.md 2d). Rückweg ist der Wert off
+  # in der Datei, nicht das Streichen dieser Zeile (dann bliebe das Drop-in liegen).
+  "deploy/systemd/wireguard-ops-cockpit-api-plan-review.conf|$UNITS/wireguard-ops-cockpit-api.service.d/zz-plan-review.conf|644"
   # Drop-in in einem FREMDEN Verzeichnis: borgmatic.service gehört dem Paket. Der
   # Einzige, der hier etwas anfasst, ist diese Datei — andere Drop-ins
   # (nach-gitlab-backup.conf) bleiben liegen, und der Rückfall entfernt nur sie.

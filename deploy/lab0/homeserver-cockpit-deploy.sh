@@ -812,7 +812,7 @@ env_dir_rights_apply   # auch für die eben angelegten .env
 umask 022   # ab hier wieder normale Rechte für Build-/Web-Dateien
 
 # ---------------------------------------------------------------------------
-# 7) systemd-Units (5 Dienste + API-Drop-in)
+# 7) systemd-Units (5 Dienste + API-Drop-ins)
 # ---------------------------------------------------------------------------
 log "7) systemd-Units installieren"
 install -m 644 "$COCKPIT_DIR/deploy/systemd/wireguard-ops-cockpit-api.service"      /etc/systemd/system/
@@ -823,6 +823,9 @@ install -m 644 "$COCKPIT_DIR/deploy/systemd/wireguard-ops-cockpit-executor.servi
 install -d -m 755 /etc/systemd/system/wireguard-ops-cockpit-api.service.d
 install -m 644 "$COCKPIT_DIR/deploy/systemd/wireguard-ops-cockpit-api-brokers.conf" \
   /etc/systemd/system/wireguard-ops-cockpit-api.service.d/brokers.conf
+# Plan-Vorschau vor dem Türsteher (doc/setup/host-run.md 2d); Rückweg: Wert off in der Datei.
+install -m 644 "$COCKPIT_DIR/deploy/systemd/wireguard-ops-cockpit-api-plan-review.conf" \
+  /etc/systemd/system/wireguard-ops-cockpit-api.service.d/zz-plan-review.conf
 cat > /etc/systemd/system/wireguard-ops-cockpit-api.service.d/api-keys.conf <<'EOF'
 [Service]
 EnvironmentFile=/etc/wireguard-ops-cockpit/api.env
