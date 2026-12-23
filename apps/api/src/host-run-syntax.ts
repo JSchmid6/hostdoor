@@ -10,17 +10,21 @@ import { type Command, splitShell, type Word } from "./host-run-shell-split.js";
 // shell text is fine, the Python inside is not). So the test does both, and
 // nothing of the plan is ever executed:
 //   - every `run` of steps and checks through
-//     `/bin/bash --noprofile --norc -O extglob -n` (the helper's shell, script
-//     on stdin, environment only LANG=C.UTF-8, short limit);
+//     `/bin/bash --noprofile --norc -n` (the helper's shell, script on stdin,
+//     environment only LANG=C.UTF-8, short limit); what passes only with
+//     `-O extglob` is "not checked: extglob-dependent";
 //   - the Python inside: the argument of `python3 -c` (also -I/-B, python,
-//     /usr/bin/python3, behind env/timeout/nice/sudo, inside $(…), `bash -c`)
-//     and the body of a here-document or here-string fed to `python3 -`,
-//     parsed with ast.parse by `python3 -I` over stdin.
+//     /usr/bin/python3, behind env/timeout/nice/sudo, inside $(…), `bash -c`,
+//     a static here-document fed to bash) and the body of a here-document or
+//     here-string fed to `python3 -`, parsed with ast.parse by `python3 -I`
+//     over stdin.
 // The shell text is split the way bash splits it (quotes, $'…', line
 // continuation, comments, operators, here-documents). What cannot be split or
 // is not static (code built from variables or substitutions, a command name
-// from an expansion, `bash -c`/`eval` with shell text built at run time, Python
-// reading a pipe or a file, python named as another command's argument) is reported as
+// from an expansion, a wrapper with an expanded word, `bash -c`/`eval` with
+// shell text built at run time, a shell or `source` reading a pipe, an
+// expanding here-document/here-string or `<(…)`, Python reading a pipe or a
+// file, python named as another command's argument) is reported as
 // "not checked" with the step — never silently as ok. A finding stops the job
 // before any model runs; it names a broken plan and is no security decision
 // (that stays with the doorkeeper).
@@ -88,6 +92,17 @@ function pythonUse(words: Word[], from: number): PythonUse {
   return { kind: "stdin" };
 }
 
+// What an interpreter reading stdin gets: the last stdin redirection wins.
+type Input = { kind: "pipe" } | { kind: "none" } | { kind: "file" } | { kind: "process" } | { kind: "dynamic"; label: string } | { kind: "text"; label: string; text: string };
+
+function commandInput(command: Command): Input {
+  const input = command.stdin[command.stdin.length - 1];
+  if (!input) return command.piped ? { kind: "pipe" } : { kind: "none" };
+  if (input.kind === "file" || input.kind === "process") return { kind: input.kind };
+  const label = input.kind === "heredoc" ? "here-document" : "here-string";
+  return input.dynamic ? { kind: "dynamic", label } : { kind: "text", label, text: input.text };
+}
+
 function interpreterInput(command: Command, via: string, snippets: PythonSnippet[], unchecked: string[], use: PythonUse): void {
   if (use.kind === "code") {
     if (!use.word) unchecked.push(`${via} -c without code`);
@@ -96,12 +111,57 @@ function interpreterInput(command: Command, via: string, snippets: PythonSnippet
     return;
   }
   if (use.kind === "other") return;
-  const input = command.stdin[command.stdin.length - 1];
-  const kind = input?.kind === "heredoc" ? "here-document" : "here-string";
-  if (!input) unchecked.push(command.piped ? `${via} reads its code from a pipe` : `${via} reads its code from stdin without a here-document`);
+  const input = commandInput(command);
+  if (input.kind === "pipe") unchecked.push(`${via} reads its code from a pipe`);
+  else if (input.kind === "none") unchecked.push(`${via} reads its code from stdin without a here-document`);
   else if (input.kind === "file") unchecked.push(`${via} reads its code from a file`);
-  else if (input.dynamic) unchecked.push(`${via} ${kind} with shell expansion (unquoted delimiter)`);
-  else snippets.push({ via: `${via} ${kind}`, code: input.text });
+  else if (input.kind === "process") unchecked.push(`${via} reads its code from a process substitution <(…)`);
+  else if (input.kind === "dynamic") unchecked.push(`${via} ${input.label} with shell expansion (unquoted delimiter)`);
+  else snippets.push({ via: `${via} ${input.label}`, code: input.text });
+}
+
+// A shell's script operand (`bash x.sh`), or -1 when it reads stdin (`-s`, none).
+function shellOperand(words: Word[], from: number): number {
+  for (let j = from; j < words.length; j++) {
+    const w = words[j].text;
+    if (w === "--" || w === "-") return j + 1 < words.length ? j + 1 : -1;
+    if (!/^[-+]./.test(w)) return j;
+    if (/^-[A-Za-z]*s[A-Za-z]*$/.test(w)) return -1;
+    if (/^[-+][oO]$/.test(w) || w === "--rcfile" || w === "--init-file") j++;
+  }
+  return -1;
+}
+
+const processSubstitution = (word: Word | undefined) => Boolean(word?.dynamic && word.text.startsWith("<("));
+const STDIN_PATH = /^\/(?:dev\/stdin|dev\/fd\/0|proc\/self\/fd\/0)$/;
+
+// Shell text a shell or `source` reads over stdin (B2, t_acca7726): a static
+// here-document or here-string is followed, text built at run time is named.
+function shellStdin(command: Command, name: string, deeper: (text: string) => void, unchecked: string[]): boolean {
+  const input = commandInput(command);
+  if (input.kind === "pipe") unchecked.push(`${name} reads shell text from a pipe; not checked`);
+  else if (input.kind === "process") unchecked.push(`${name} reads shell text from a process substitution <(…); not checked`);
+  else if (input.kind === "dynamic") unchecked.push(`${name} ${input.label} with shell expansion; shell text built at run time is not checked`);
+  else if (input.kind === "text") deeper(input.text);
+  else return false;
+  return true;
+}
+
+// What a shell or `source` at `at` runs: its `-c` text, a script operand or
+// stdin. Static text is followed; text built at run time is named.
+function shellRuns(command: Command, at: number, deeper: (text: string) => void, unchecked: string[]): void {
+  const words = command.words;
+  const name = basename(words[at].text);
+  const source = name === "source" || name === ".";
+  const flag = source ? -1 : words.findIndex((w, index) => index > at && /^-[A-Za-z]*c[A-Za-z]*$/.test(w.text));
+  const code = flag >= 0 ? words[flag + 1] : undefined;
+  if (code && !code.dynamic) return deeper(code.text);
+  if (code) { unchecked.push(`${name} -c runs shell text built at run time (expansion or substitution); not checked`); return; }
+  const script = flag >= 0 ? undefined : source ? words[at + 1] : words[shellOperand(words, at + 1)];
+  if (processSubstitution(script)) { unchecked.push(`${name} runs shell text from a process substitution <(…); not checked`); return; }
+  const readsStdin = flag < 0 && (script ? STDIN_PATH.test(script.text) : !source);
+  if (readsStdin && shellStdin(command, name, deeper, unchecked)) return;
+  if (!source && words.some((w) => /python/.test(w.text))) unchecked.push(`${name} runs shell text built at run time that mentions python`);
 }
 
 // The Python a shell text runs: the code of each interpreter call, and what is
@@ -128,23 +188,24 @@ export function shellPython(run: string, depth = 0): ShellPython {
     while (start < words.length && (RESERVED.has(words[start].text) || ASSIGNMENT.test(words[start].text))) start++;
     const name = words[start] ? basename(words[start].text) : "";
     const later = words.findIndex((w, index) => index > start && PYTHON.test(basename(w.text)));
-    const at = PYTHON.test(name) ? start : WRAPPERS.has(name) ? later : -1;
-    // A command name from an expansion (`$PY -c …`, `"${PYTHON:-python3}" -c …`,
-    // also behind a wrapper) can be any interpreter: not checked (H3, t_913be6c4).
-    const dynamicName = words[start]?.dynamic ? start
-      : WRAPPERS.has(name) && later < 0 ? words.findIndex((w, index) => index > start && w.dynamic && /^-[A-Za-z]*c/.test(words[index + 1]?.text ?? "")) : -1;
-    if (dynamicName >= 0) {
-      unchecked.push(`command named through a shell expansion (${words[dynamicName].text.slice(0, 60)}); what it runs is not checked`);
-    } else if (at >= 0) {
-      const via = basename(words[at].text);
-      if (words[at].dynamic) unchecked.push(`interpreter named through a shell expansion: ${via.slice(0, 60)}`);
-      else interpreterInput(command, via, snippets, unchecked, pythonUse(words, at + 1));
-    } else if (SHELLS.test(name)) {
-      const flag = words.findIndex((w, index) => index > start && /^-[A-Za-z]*c[A-Za-z]*$/.test(w.text));
-      const code = flag >= 0 ? words[flag + 1] : undefined;
-      if (code && !code.dynamic) deeper(code.text);
-      else if (code) unchecked.push(`${name} -c runs shell text built at run time (expansion or substitution); not checked`);
-      else if (words.some((w) => /python/.test(w.text))) unchecked.push(`${name} runs shell text built at run time that mentions python`);
+    // Behind a wrapper the command it runs is its first python or shell word.
+    const inner = WRAPPERS.has(name) ? words.findIndex((w, index) => index > start && (PYTHON.test(basename(w.text)) || SHELLS.test(basename(w.text)))) : start;
+    const runs = words[inner] ? basename(words[inner].text) : "";
+    // A command name from an expansion (`$PY -c …`, `"${PYTHON:-python3}" -c …`)
+    // can be any interpreter: not checked (H3, t_913be6c4). Behind a wrapper
+    // that names no python or shell, any expanded word may be the command
+    // (`timeout 5 $PY -I -c …`, `sudo -u root "$PY" - <<…`; B2, t_acca7726).
+    const wrapped = inner < 0 ? words.findIndex((w, index) => index > start && w.dynamic) : -1;
+    if (words[start]?.dynamic) {
+      unchecked.push(`command named through a shell expansion (${words[start].text.slice(0, 60)}); what it runs is not checked`);
+    } else if (wrapped >= 0) {
+      unchecked.push(`${name.slice(0, 40)} runs a command with a word from a shell expansion (${words[wrapped].text.slice(0, 60)}); what it runs is not checked`);
+    } else if (words[inner]?.dynamic && (PYTHON.test(runs) || SHELLS.test(runs))) {
+      unchecked.push(`interpreter named through a shell expansion: ${runs.slice(0, 60)}`);
+    } else if (PYTHON.test(runs)) {
+      interpreterInput(command, runs, snippets, unchecked, pythonUse(words, inner + 1));
+    } else if (SHELLS.test(runs) || runs === "source" || runs === ".") {
+      shellRuns(command, inner, deeper, unchecked);
     } else if (name === "eval") {
       const args = words.slice(start + 1);
       if (args.some((w) => w.dynamic)) unchecked.push("eval runs shell text built at run time (expansion or substitution); not checked");
@@ -196,17 +257,26 @@ const AST_CHECK = [
 
 type ParseResult = { line: number | null; message: string } | { unchecked: string } | null;
 
-// Like the helper's step shell (deploy/helpers/cockpit-host-run: LANG=C.UTF-8).
-// `-O extglob`: bash parses line by line, so a plan's own `shopt -s extglob`
-// takes effect before `ls !(x)` is read when it runs; `-n` executes no shopt
-// and would reject the pattern (H2/H9, t_913be6c4).
-export const BASH_SYNTAX_ARGS = ["--noprofile", "--norc", "-O", "extglob", "-n"];
+// Like the helper's step shell (deploy/helpers/cockpit-host-run: no extglob,
+// LANG=C.UTF-8; H9, t_913be6c4).
+export const BASH_SYNTAX_ARGS = ["--noprofile", "--norc", "-n"];
+// Second look only when the first fails: bash parses line by line, so a plan's
+// own `shopt -s extglob` on an earlier line of its own takes effect before
+// `ls !(x)` is read when it runs, but `-n` executes no shopt. Whether the shopt
+// really comes first (not on the same line, in an `if` or a function) `-n`
+// cannot tell, so passing only with extglob is "not checked", never ok
+// (B1, t_acca7726).
+export const BASH_SYNTAX_EXTGLOB_ARGS = ["--noprofile", "--norc", "-O", "extglob", "-n"];
 export const BASH_SYNTAX_ENV = { LANG: "C.UTF-8" };
 
 export async function bashSyntaxError(run: string, tools: SyntaxTools): Promise<ParseResult> {
   const result = await runWithInput(tools.bash, BASH_SYNTAX_ARGS, run, tools.timeoutMs, BASH_SYNTAX_ENV);
   if (result.error) return { unchecked: `bash -n not available: ${result.error}` };
   if (result.code === 0) return null;
+  const extglob = await runWithInput(tools.bash, BASH_SYNTAX_EXTGLOB_ARGS, run, tools.timeoutMs, BASH_SYNTAX_ENV);
+  if (!extglob.error && extglob.code === 0) {
+    return { unchecked: "bash -n: extglob-dependent (valid only if `shopt -s extglob` takes effect on an earlier line of its own); not checked" };
+  }
   const text = result.stderr.trim().split("\n").find((line) => line.trim()) ?? `bash -n exit ${result.code}`;
   const line = /line (\d+):/.exec(text);
   return { line: line ? Number(line[1]) : null, message: text.replace(/^.*?bash: (?:line \d+: )?/, "").slice(0, 300) };

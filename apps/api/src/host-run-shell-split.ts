@@ -4,7 +4,7 @@
 // Split out of host-run-syntax.ts (card t_913be6c4, H11); behavior unchanged.
 
 export interface Word { text: string; dynamic: boolean; quoted: boolean }
-export type Stdin = { kind: "heredoc" | "herestring"; text: string; dynamic: boolean } | { kind: "file" };
+export type Stdin = { kind: "heredoc" | "herestring"; text: string; dynamic: boolean } | { kind: "file" } | { kind: "process" };
 export interface Command { words: Word[]; stdin: Stdin[]; piped: boolean }
 
 export class ShellSplitError extends Error {}
@@ -108,7 +108,8 @@ export function splitShell(s: string, nested: string[]): Command[] {
     } else if (redirect === "herestring") {
       command.stdin.push({ kind: "herestring", text: done.text + "\n", dynamic: done.dynamic });
     } else if (redirect === "stdin-file") {
-      command.stdin.push({ kind: "file" });
+      // `< <(…)`: stdin is the output of a command, i.e. text built at run time.
+      command.stdin.push(done.dynamic && done.text.startsWith("<(") ? { kind: "process" } : { kind: "file" });
     } else if (redirect === null) {
       command.words.push(done);
     }

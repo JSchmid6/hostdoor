@@ -495,23 +495,38 @@ Parsen und vor `reviewHostRun`, in dieser Reihenfolge:
 
 1. **Syntaxtest** (`apps/api/src/host-run-syntax.ts`, Zerleger `host-run-shell-split.ts`, rein
    statisch, nichts aus dem Plan wird ausgeführt): je `run` von Schritten und Checks
-   `/bin/bash --noprofile --norc -O extglob -n` (Skript über stdin, Umgebung nur `LANG=C.UTF-8` wie
-   die Schritt-Shell des Helfers, 5 s; `-O extglob`, weil bash beim echten Lauf zeilenweise liest
-   und ein `shopt -s extglob` des Plans vor `ls !(x)` schon wirkt, `-n` aber kein `shopt` ausführt;
-   Karte t_913be6c4), dazu das Python darin per `ast.parse` (`python3 -I -S`, Code als
+   `/bin/bash --noprofile --norc -n` (Skript über stdin, Umgebung nur `LANG=C.UTF-8` wie die
+   Schritt-Shell des Helfers, ohne extglob wie sie, 5 s). Scheitert das, läuft derselbe Text noch
+   einmal mit `-O extglob -n`: geht er nur so durch, heißt der Schritt „nicht geprüft:
+   extglob-abhängig“ (kein Stopp, kein „ok“). Grund: bash liest beim echten Lauf zeilenweise, ein
+   `shopt -s extglob` des Plans auf eigener Zeile wirkt also vor `ls !(x)`; ob das `shopt` wirklich
+   vorher wirkt (nicht in derselben Zeile, nicht im `if`-Block oder in einer Funktion), sieht
+   `-n` nicht, und ohne `shopt` ist es ein echter Syntaxfehler. Scheitert auch der zweite Lauf,
+   ist es ein FEHLER mit der Meldung des Laufs ohne extglob (Karten t_913be6c4, t_acca7726 B1).
+   Dazu das Python darin per `ast.parse` (`python3 -I -S`, Code als
    JSON über stdin, ein Aufruf je Manifest): das Argument von `python3 -c` (auch `-I`/`-B`/`-IBc…`,
    `python`, `/usr/bin/python3`, hinter `env`/`timeout`/`nice`/`sudo`/…, in `$(…)`, `` `…` ``,
-   `<(…)` und `bash -c '…'`) sowie Heredoc- und Here-String-Körper, die `python3 -` bzw. `python3`
-   liest. Die Wort-Zerlegung folgt bash (einfache Anführungszeichen, Doppelquotes mit Backslash nur
+   `<(…)`, `bash -c '…'` und einem statischen Heredoc oder Here-String, den `bash`/`sh`/`source
+   /dev/stdin` liest) sowie Heredoc- und Here-String-Körper, die `python3 -` bzw. `python3` liest.
+   Die Wort-Zerlegung folgt bash (einfache Anführungszeichen, Doppelquotes mit Backslash nur
    vor Dollar, Backtick, Anführungszeichen, Backslash und Zeilenwechsel, `$'…'`, Zeilenfortsetzung, Kommentare, `;` `&&` `||` `|`,
    Zeilenwechsel, Umleitungen, `<<-`). **Nicht geprüft** (mit Schritt ausgewiesen, nie still „ok“):
    Code aus Variablen oder Ersetzungen (`python3 -c "$CODE"`), ein Befehlsname aus einer Expansion
-   (`PY=python3; $PY -c …`, `"${PYTHON:-python3}" -c …`, auch hinter `timeout`/`sudo`/…),
-   `bash -c "$CMD"` und `eval "$C"` mit zur Laufzeit gebautem Text, Heredoc mit unquotiertem
+   (`PY=python3; $PY -c …`, `"${PYTHON:-python3}" -c …`), ein Wrapper (`timeout`/`sudo`/`env`/…)
+   ohne `python`- oder Shell-Wort, nach dem irgendein Wort aus einer Expansion steht
+   (`timeout 5 $PY -I -c …`, `sudo -u root "$PY" - <<'EOF'`; auch `sudo -u "$U" ls` heißt deshalb
+   „teilweise geprüft“, nie Stopp), `bash -c "$CMD"` und `eval "$C"` mit zur Laufzeit gebautem
+   Text, `bash`/`sh`/`dash` und `source`/`.` ohne statischen `-c`-Text, die Laufzeittext aus einer
+   Pipe (`echo "$C" | bash`), einem Here-String oder Heredoc mit Expansion (`bash -s <<< "$C"`) oder
+   aus `<(…)` lesen (`source <(…)`, `bash < <(…)`; Karte t_acca7726 B2), Heredoc mit unquotiertem
    Begrenzer und `$`/`` ` ``/`\` im Körper, Python aus einer Pipe oder Datei, `python3 -c` als
    Argument eines anderen Befehls (`find -exec`, `docker exec`, `ssh`), nicht zerlegbarer Text,
-   fehlendes `python3` am Host der API (dann läuft nur `bash -n`). Ein Fehler (Schritt, Zeile,
-   Meldung) beendet den Job sofort als `blocked_prerequisite` mit Grund
+   fehlendes `python3` am Host der API (dann läuft nur `bash -n`), ein Text, der nur mit
+   `-O extglob` durchgeht (s. o.). **Bekannte Grenze, still „ok“:** Funktionen und Aliase, die
+   `python3` umbenennen (`py() { python3 "$@"; }; py -c 'x = = 1'`, `alias py=python3`), und ein
+   Shell-Skript aus einer Datei (`bash /opt/x.sh`, `source "$F"`), dessen Inhalt der Test nicht
+   liest; dafür bräuchte es Namensauflösung über Zeilen bzw. das Lesen fremder Dateien.
+   Ein Fehler (Schritt, Zeile, Meldung) beendet den Job sofort als `blocked_prerequisite` mit Grund
    `Manifest syntax test failed: S1 (<name>): Python, Zeile 1: python3 -c: <Meldung>`, vor jedem
    Modelllauf; Audit `hermes.host_run.syntax_failed`; zählt nicht zum Circuit Breaker (nichts lief).
    „Kein Netz“ heißt hier: es wird nichts ausgeführt, also auch nichts verbunden; eine eigene
@@ -1141,9 +1156,12 @@ hebt. Der Normalfall ist Durchlaufen. Das gilt für beide Prüfungen: den Türst
   `bash -n` allein lässt es durch; gutes Manifest; bash-Fehler mit Zeile; Heredoc und Check;
   bash-treue Zerlegung (Quotes, `$'…'`, Fortsetzung, Kommentare, Operatoren, `$(…)`, `bash -c`);
   „nicht geprüft“ statt ok (Variable, Pipe, Datei, Heredoc mit Ersetzung, `find -exec`, nicht
-  zerlegbar, kein `python3`, Befehlsname aus Expansion, `bash -c`/`eval` mit Laufzeit-Text) und
-  dann Kopf „teilweise geprüft“; `bash -n` mit `-O extglob` und nur `LANG=C.UTF-8`
-  (`shopt -s extglob` + `ls !(x)`); Plan-Vorschau ≤ 8 Zeilen ohne Skripttext.
+  zerlegbar, kein `python3`, Befehlsname aus Expansion, `bash -c`/`eval` mit Laufzeit-Text,
+  Wrapper mit Expansion, Shell oder `source` aus Pipe, Here-String/Heredoc mit Expansion oder
+  `<(…)`) und dann Kopf „teilweise geprüft“; `bash -n` erst ohne, dann mit `-O extglob`, beide nur
+  mit `LANG=C.UTF-8` (`shopt -s extglob` auf eigener Zeile + `ls !(x)` stoppt nicht; `!(a)` ohne
+  `shopt`, `shopt` in derselben Zeile, im `if`, in einer Funktion und `case @(a|b))` sind nie „ok“;
+  ein Fehler trägt die Meldung des Laufs ohne extglob); Plan-Vorschau ≤ 8 Zeilen ohne Skripttext.
 - `apps/api/test/host-run-flow.test.ts`, Block „syntax test, plan preview and plan review“: Schalter
   aus (Türsteher wie bisher, kein neues Feld, `planReview` 400), Schalter an (803d78f3 stoppt vor
   jedem Modell, außerhalb des Breakers), Abstimmung (`passt` ohne Freigabe, Policy und Envelope wie

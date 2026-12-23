@@ -140,7 +140,7 @@ describe("syntax test: what cannot be checked is named, never ok", () => {
     const cases: Array<[string, RegExp]> = [
       ["PY=python3; $PY -c 'x = = 1'", /^command named through a shell expansion \(\$PY\)/],
       ["\"${PYTHON:-python3}\" -c 'print(1)'", /^command named through a shell expansion \(\$\{PYTHON:-python3\}\)/],
-      ["timeout 5 \"$PY\" -c 'x = = 1'", /^command named through a shell expansion \(\$PY\)/],
+      ["timeout 5 \"$PY\" -c 'x = = 1'", /^timeout runs a command with a word from a shell expansion \(\$PY\)/],
       ["CMD=\"python3 -c 'x = = 1'\"; bash -c \"$CMD\"", /^bash -c runs shell text built at run time/],
       ["C=\"python3 -c 'x = = 1'\"; eval \"$C\"", /^eval runs shell text built at run time/],
     ];
@@ -156,32 +156,88 @@ describe("syntax test: what cannot be checked is named, never ok", () => {
     // Static forms are still checked as before.
     expect(shellPython("bash -c \"python3 -c 'x = 1'\"; eval 'echo hi'")).toEqual({ snippets: [{ via: "python3 -c", code: "x = 1" }], unchecked: [] });
   });
+
+  // B2 (t_acca7726): behind a wrapper with an expanded word, and a shell or
+  // `source` reading text built at run time, these were silently "ok".
+  it("a wrapper with an expanded word, a shell or source reading a pipe, an expanding here-string or <(…): not checked", async () => {
+    const cases: Array<[string, RegExp]> = [
+      ["timeout 5 $PY -I -c 'x = = 1'", /^timeout runs a command with a word from a shell expansion \(\$PY\)/],
+      ["sudo -u root \"$PY\" -I -c 'x = = 1'", /^sudo runs a command with a word from a shell expansion \(\$PY\)/],
+      ["timeout 5 \"$PY\" - <<'EOF'\nx = = 1\nEOF", /^timeout runs a command with a word from a shell expansion \(\$PY\)/],
+      ["echo \"$C\" | bash", /^bash reads shell text from a pipe/],
+      ["bash -s <<< \"$C\"", /^bash here-string with shell expansion/],
+      ["source <(printf '%s' \"$CMD\")", /^source runs shell text from a process substitution/],
+      // Same class: stdin from <(…), a shell behind a wrapper, /dev/stdin as the script.
+      ["bash < <(printf '%s' \"$CMD\")", /^bash reads shell text from a process substitution/],
+      ["sudo bash <<< \"$C\"", /^bash here-string with shell expansion/],
+      ["bash /dev/stdin <<EOF\n$C\nEOF", /^bash here-document with shell expansion/],
+    ];
+    for (const [run, reason] of cases) {
+      const found = shellPython(run);
+      expect(found.snippets, run).toEqual([]);
+      expect(found.unchecked, run).toEqual([expect.stringMatching(reason)]);
+    }
+    const result = await checkHostRunSyntax(manifest(cases.map(([run], index) => ({ name: `case ${index + 1}`, run }))));
+    expect(result.errors).toEqual([]);
+    expect(result.unchecked.map((item) => item.where)).toEqual(cases.map((_, index) => `S${index + 1} (case ${index + 1})`));
+    expect(syntaxSummary(result)).toMatch(/^teilweise geprüft \(bash -n 9, Python 0\); nicht geprüft: S1 \(case 1\)/);
+    // Static text is still followed: a shell behind a wrapper, a quoted here-document into bash or `. /dev/stdin`.
+    expect(shellPython("timeout 5 bash -c \"python3 -c 'x = 1'\"").snippets).toEqual([{ via: "python3 -c", code: "x = 1" }]);
+    expect(shellPython("bash <<'EOF'\npython3 -c 'y = = 1'\nEOF").snippets).toEqual([{ via: "python3 -c", code: "y = = 1" }]);
+    expect(shellPython(". /dev/stdin <<< \"python3 -c 'z = 1'\"").snippets).toEqual([{ via: "python3 -c", code: "z = 1" }]);
+    // Scripts and wrappers without expansion stay quiet.
+    expect(shellPython("sudo -u www-data ls /tmp; bash /opt/x.sh; source /etc/os-release; timeout 5 sh -s < /tmp/x.sh")).toEqual({ snippets: [], unchecked: [] });
+  });
 });
 
-describe("syntax test: bash -n like the helper's shell (H2, H9, t_913be6c4)", () => {
-  it("accepts an extglob pattern after the plan's own shopt -s extglob, as the real run does", async () => {
-    const run = "shopt -s extglob\nls -d /etc/!(nonexistent)";
-    expect(await bashSyntaxError(run, DEFAULT_SYNTAX_TOOLS)).toBeNull();
-    const result = await checkHostRunSyntax(manifest([{ name: "extglob", run }]));
-    expect(result).toMatchObject({ errors: [], unchecked: [], shellChecked: 1 });
-    expect(syntaxSummary(result)).toBe("ok (bash -n 1, Python 0)");
-    // A real shell error is still found with extglob on.
-    expect(await bashSyntaxError("ls !(x\n", DEFAULT_SYNTAX_TOOLS)).toMatchObject({ line: expect.any(Number) });
+describe("syntax test: bash -n like the helper's shell (H2, H9, t_913be6c4; B1, t_acca7726)", () => {
+  it("an extglob pattern that passes only with -O extglob is not checked, never ok and no stop", async () => {
+    // A: the plan's own shopt on a line of its own; the real run has rc 0, so no stop.
+    const own = "shopt -s extglob\nls -d /etc/!(nonexistent)";
+    expect(await bashSyntaxError(own, DEFAULT_SYNTAX_TOOLS)).toEqual({ unchecked: expect.stringMatching(/^bash -n: extglob-dependent/) });
+    const result = await checkHostRunSyntax(manifest([{ name: "extglob", run: own }]));
+    expect(result).toMatchObject({ errors: [], shellChecked: 0 });
+    expect(result.unchecked).toEqual([{ where: "S1 (extglob)", reason: expect.stringMatching(/^bash -n: extglob-dependent/) }]);
+    expect(syntaxSummary(result)).toBe("teilweise geprüft (bash -n 0, Python 0); nicht geprüft: S1 (extglob)");
+    // B–F: real syntax errors at run time (rc 2 in the helper's shell); never "ok".
+    const broken = [
+      "ls -d !(a)",
+      "shopt -s extglob; ls -d !(a)",
+      "if true; then\n shopt -s extglob\n ls -d !(a)\nfi",
+      "f() {\n shopt -s extglob\n ls -d !(a)\n}\nf",
+      "case a in @(a|b)) echo y;; esac",
+    ];
+    for (const run of broken) {
+      const found = await checkHostRunSyntax(manifest([{ name: "b", run }]));
+      expect(syntaxSummary(found), run).not.toMatch(/^ok/);
+      expect(found.shellChecked, run).toBe(0);
+      expect(found.unchecked, run).toEqual([{ where: "S1 (b)", reason: expect.stringMatching(/extglob-dependent/) }]);
+    }
   });
 
-  it("calls bash with --noprofile --norc -O extglob -n and only LANG=C.UTF-8 in the environment", async () => {
+  it("a shell error with and without extglob is an error with the message of the run without extglob", async () => {
+    const result = await bashSyntaxError("ls !(x\n", DEFAULT_SYNTAX_TOOLS);
+    // With -O extglob bash says "unexpected EOF while looking for matching `)'".
+    expect(result).toEqual({ line: 1, message: "syntax error near unexpected token `('" });
+  });
+
+  it("calls bash with --noprofile --norc -n, then -O extglob -n, both with only LANG=C.UTF-8 in the environment", async () => {
     const dir = mkdtempSync(path.join(tmpdir(), "syntax-bash-"));
     try {
       const fake = path.join(dir, "bash");
-      writeFileSync(fake, "#!/bin/sh\nprintf 'bash: line 1: args=%s env=%s\\n' \"$*\" \"$(/usr/bin/env | /usr/bin/sort | /usr/bin/tr '\\n' ' ')\" >&2\nexit 2\n");
+      const log = path.join(dir, "calls.log");
+      writeFileSync(fake, `#!/bin/sh\nprintf 'args=%s env=%s\\n' "$*" "$(/usr/bin/env | /usr/bin/sort | /usr/bin/tr '\\n' ' ')" >> '${log}'\nprintf 'bash: line 1: args=%s\\n' "$*" >&2\nexit 2\n`);
       chmodSync(fake, 0o755);
       const result = await bashSyntaxError("true", { ...DEFAULT_SYNTAX_TOOLS, bash: fake });
-      expect(result).toMatchObject({ line: 1 });
-      const message = (result as { message: string }).message;
-      expect(message).toContain("args=--noprofile --norc -O extglob -n ");
-      // sh may add PWD (and similar) itself; nothing of the API's environment arrives.
-      const env = message.slice(message.indexOf("env=") + 4).trim().split(" ").filter((entry) => !/^(?:PWD|SHLVL|_|OLDPWD)=/.test(entry));
-      expect(env).toEqual(["LANG=C.UTF-8"]);
+      // Both fail: an error, with the message of the first run (without extglob).
+      expect(result).toEqual({ line: 1, message: "args=--noprofile --norc -n" });
+      const calls = readFileSync(log, "utf8").trim().split("\n");
+      expect(calls.map((call) => call.slice(0, call.indexOf(" env=")))).toEqual(["args=--noprofile --norc -n", "args=--noprofile --norc -O extglob -n"]);
+      for (const call of calls) {
+        // sh may add PWD (and similar) itself; nothing of the API's environment arrives.
+        const env = call.slice(call.indexOf("env=") + 4).trim().split(" ").filter((entry) => !/^(?:PWD|SHLVL|_|OLDPWD)=/.test(entry));
+        expect(env, call).toEqual(["LANG=C.UTF-8"]);
+      }
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
