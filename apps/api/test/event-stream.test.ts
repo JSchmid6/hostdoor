@@ -290,6 +290,21 @@ describe("GET /api/hermes/events: real streams", { timeout: 20_000 }, () => {
     for (const event of stream.jobEvents()) expect(event.body.erklaerung.length).toBeLessThanOrEqual(240);
   });
 
+  it("?art=abstimmung_wartet: 200, the plan review arrives once with its kind, staying there adds none", async () => {
+    const on = await setup();
+    const stream = await openStream(on.base, "?art=abstimmung_wartet", on.auth.james);
+    await stream.connected();
+    const job = on.create("james", "t_plan");
+    on.move(job, "blocked_plan_review");
+    await until(() => stream.jobEvents().length === 1);
+    on.move(job, "blocked_plan_review", "reviewing");
+    on.move(job, "withdrawn");
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    expect(stream.jobEvents()).toHaveLength(1);
+    expect(stream.jobEvents()[0]!.body.arten).toEqual(["abstimmung_wartet"]);
+    expect(stream.jobEvents()[0]!.body.status.to).toBe("blocked_plan_review");
+  });
+
   it("freigabe_abgelaufen: a passed deadline gives exactly one event", async () => {
     const on = await setup({ settings: { expiryCheckMs: 20 } });
     const stream = await openStream(on.base, "?art=freigabe_abgelaufen", on.auth.james);

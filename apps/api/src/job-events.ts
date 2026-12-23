@@ -18,15 +18,18 @@ export const EXPLANATION_MAX = 240;
 
 // Ereigniskanal-Arten, identisch zur Tabelle in kanban-wache/cockpit_ereignisse.py
 // (`ableiten`). Status, die die Tabelle nicht kennt, sind `unbekannt`.
-export const ARTEN = ["freigabe_erteilt", "freigabe_abgelehnt", "job_fertig", "job_gescheitert", "freigabe_abgelaufen", "unbekannt"] as const;
+export const ARTEN = ["freigabe_erteilt", "freigabe_abgelehnt", "job_fertig", "job_gescheitert", "freigabe_abgelaufen", "abstimmung_wartet", "unbekannt"] as const;
 export type Art = (typeof ARTEN)[number];
 
 const WAITING = "blocked_user_approval";
+// Plan-Abstimmung (PR #143): wartet auf die Antwort des Bestellers, nicht auf den Operator.
+const PLAN_REVIEW = "blocked_plan_review";
 const RUNNING = new Set(["pending", "queued", "running"]);
 const PROGRESS = new Set([...RUNNING, "pending_approval", WAITING]);
 const REJECTED = new Set(["rejected", "denied", "withdrawn", "cancelled", "canceled"]);
 
 export function deriveArten(from: string | null, to: string, deadlinePassed = false): Art[] {
+  if (to === PLAN_REVIEW) return from === PLAN_REVIEW ? [] : ["abstimmung_wartet"];
   if (to === WAITING || to === from) return deadlinePassed ? ["freigabe_abgelaufen"] : [];
   const arten: Art[] = [];
   if (from === WAITING && (RUNNING.has(to) || to === "completed")) arten.push("freigabe_erteilt");

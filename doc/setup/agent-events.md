@@ -78,15 +78,20 @@ Identisch zur Tabelle in `kanban-wache/cockpit_ereignisse.py` (`ableiten`), in T
 | `blocked_user_approval` → `completed` | `freigabe_erteilt`, `job_fertig` |
 | * → `rejected`/`denied`/`withdrawn`/`cancelled`/`canceled` | `freigabe_abgelehnt` |
 | * → `expired`, oder Freigabefrist vorbei bei wartendem Job | `freigabe_abgelaufen` |
+| * (auch erster gesehener Stand) → `blocked_plan_review` | `abstimmung_wartet` (kein Ende; bleibt der Status, `[]`) |
 | * → `completed` | `job_fertig` |
 | * → `failed`, `failed_*` | `job_gescheitert` |
 | * → `pending`/`queued`/`running`/`pending_approval`/`blocked_user_approval` | `[]` (Fortgang) |
+| `blocked_plan_review` → `withdrawn` (nachschärfen, so nicht, Frist verfallen) | `freigabe_abgelehnt` (Ende) |
 | * → sonst | `unbekannt` |
 
 Abgleich mit `JobStatus` (`packages/domain`): `queued`, `expired`, `denied`, `cancelled`/`canceled`
 kommen als Status nicht vor (die Tabelle bleibt trotzdem gleich). `blocked_policy`,
-`blocked_prerequisite`, `blocked_runner_busy`, `blocked_plan_review` und `rollback_completed` stehen
-nicht in der Tabelle und ergeben deshalb `unbekannt` — wie im Python-Vorbild.
+`blocked_prerequisite`, `blocked_runner_busy` und `rollback_completed` stehen nicht in der Tabelle und
+ergeben deshalb `unbekannt` — wie im Python-Vorbild. `blocked_plan_review` (Plan-Abstimmung,
+`doc/setup/host-run.md` 2d) wartet auf die Antwort des Bestellers, nicht auf den Operator: Die Art
+`abstimmung_wartet` kommt beim Eintritt (auch als erster gesehener Stand), damit die 30-min-Frist nicht
+still verfällt.
 
 **Freigabe abgelaufen ohne Statuswechsel:** Ein wartender Job bleibt nach Ablauf seiner Frist
 (`output.envelope.expiresAt` bzw. `output.breaker.approvalExpiresAt`) in `blocked_user_approval`. Ein
@@ -100,7 +105,7 @@ Frist) kann nach erneutem Ablauf wieder eines auslösen.
 ## Filter
 
 Query-Parameter, alle optional, UND-verknüpft; je Feld kommagetrennt oder wiederholt (ODER innerhalb
-des Felds). Ein ungültiger Wert ergibt `400` mit dem Feldnamen (`{"message":"field job: invalid filter value","field":"job"}`).
+des Felds; Leerzeichen um einen Wert werden entfernt, leere Werte ignoriert). Ein ungültiger Wert ergibt `400` mit dem Feldnamen (`{"message":"field job: invalid filter value","field":"job"}`).
 
 | Parameter | wirkt auf | gültig |
 |---|---|---|

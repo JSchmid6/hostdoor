@@ -45,7 +45,19 @@ describe("deriveArten: one test per row of the event channel table (cockpit_erei
     expect(deriveArten(null, to)).toEqual([]);
   });
 
-  it.each(["blocked_policy", "blocked_prerequisite", "blocked_runner_busy", "blocked_plan_review", "rollback_completed", "mystery"])("* → %s (not in the table) = unbekannt", (to) => {
+  it("* (also the first state seen) → blocked_plan_review = abstimmung_wartet; staying there = no kind", () => {
+    expect(deriveArten("running", "blocked_plan_review")).toEqual(["abstimmung_wartet"]);
+    expect(deriveArten(null, "blocked_plan_review")).toEqual(["abstimmung_wartet"]);
+    expect(deriveArten("blocked_plan_review", "blocked_plan_review")).toEqual([]);
+    expect(deriveArten("blocked_plan_review", "blocked_plan_review", true)).toEqual([]);
+  });
+
+  it("blocked_plan_review → withdrawn (nachschaerfen/so_nicht/deadline) = freigabe_abgelehnt; → running = progress", () => {
+    expect(deriveArten("blocked_plan_review", "withdrawn")).toEqual(["freigabe_abgelehnt"]);
+    expect(deriveArten("blocked_plan_review", "running")).toEqual([]);
+  });
+
+  it.each(["blocked_policy", "blocked_prerequisite", "blocked_runner_busy", "rollback_completed", "mystery"])("* → %s (not in the table) = unbekannt", (to) => {
     expect(deriveArten("running", to)).toEqual(["unbekannt"]);
   });
 
@@ -167,6 +179,10 @@ describe("event filter", () => {
     expect(parseEventFilter({ job: `${uuid}`, operation: ["t_1,t_2", "t_3"], status: "completed", art: "job_fertig,freigabe_erteilt" })).toEqual({
       filter: { job: [uuid], operation: ["t_1", "t_2", "t_3"], status: ["completed"], art: ["job_fertig", "freigabe_erteilt"] },
     });
+  });
+
+  it("accepts the kind abstimmung_wartet as art filter (values are trimmed)", () => {
+    expect(parseEventFilter({ art: " abstimmung_wartet " })).toEqual({ filter: { job: [], operation: [], status: [], art: ["abstimmung_wartet"] } });
   });
 
   it.each([["job", "not-a-uuid"], ["operation", "-bad"], ["status", "Completed!"], ["art", "job_done"]])("invalid %s → names the field", (field, value) => {
