@@ -689,13 +689,41 @@ git -C "$COCKPIT_DIR" -c advice.detachedHead=false checkout --quiet --detach "$R
 # dieses Skript fest belegt (Befund B1, Karte t_c3cec8d8): ein Modul
 # deploy/helpers/cockpit-host-run.mjs ersetzte sonst den Root-Helfer der Tür, den
 # sudo über node startet, mit Bytes, die keine Änderung von
-# deploy/helpers/cockpit-host-run sind. Geprüft vor jeder Installation; die Liste
-# hält deploy-helper-imports.test.ts gegen die install-Zeilen von Schritt 8 aktuell.
-LIB_FIXED_TARGETS=(cockpit-capability-action.mjs cockpit-self-update-run cockpit-self-update-snapshot
-  homeserver-cockpit-deploy.sh cockpit-host-run.mjs cockpit-host-snapshot cockpit-borg-retention.mjs)
+# deploy/helpers/cockpit-host-run sind. Geprüft vor jeder Installation, gegen
+# LIB_FIXED: die eine Quelle der festen Ziele in LIB (Quelle|Name|Modus, wie die
+# Tabelle des VPS-Deploys). Schritt 8 installiert sie nur über install_lib, das
+# keinen Namen außerhalb der Tabelle kennt; deploy-helper-imports.test.ts lehnt
+# jede andere Zeile ab, die nach LIB schreibt (Karte t_d05e260d).
+LIB_FIXED=(
+  "deploy/helpers/cockpit-capability-action|cockpit-capability-action.mjs|755"
+  "deploy/helpers/cockpit-self-update-run|cockpit-self-update-run|755"
+  "deploy/helpers/cockpit-self-update-snapshot|cockpit-self-update-snapshot|755"
+  "deploy/lab0/homeserver-cockpit-deploy.sh|homeserver-cockpit-deploy.sh|755"
+  "deploy/helpers/cockpit-host-run|cockpit-host-run.mjs|755"
+  "deploy/helpers/cockpit-host-snapshot|cockpit-host-snapshot|644"
+  "deploy/helpers/cockpit-borg-retention.mjs|cockpit-borg-retention.mjs|755"   # nur lab0
+)
+# install_lib <Name>: genau der Eintrag aus LIB_FIXED, root-eigen, neues Inode
+# (install in temp + mv): ein laufender bash liest sein altes Skript weiter, auch
+# wenn er sich gerade selbst ersetzt.
+install_lib() {
+  local entry source mode tgt
+  for entry in "${LIB_FIXED[@]}"; do
+    [ "$(cut -d'|' -f2 <<<"$entry")" = "$1" ] || continue
+    source="${entry%%|*}"; mode="${entry##*|}"
+    [ -f "$COCKPIT_DIR/$source" ] \
+      || die "$source fehlt im Checkout ($REPO_COMMIT) — Skript mit REPO_COMMIT=<merge-sha> erneut ausführen."
+    tgt="/usr/local/lib/wireguard-ops-cockpit/$1"
+    install -m "$mode" -o root -g root "$COCKPIT_DIR/$source" "$tgt.new-$$"
+    mv -f "$tgt.new-$$" "$tgt"
+    return 0
+  done
+  die "install_lib: $1 steht nicht in LIB_FIXED — nichts installiert."
+}
 for f in "$COCKPIT_DIR"/deploy/helpers/*.mjs; do
   [ -f "$f" ] && [ ! -x "$f" ] || continue
-  for name in "${LIB_FIXED_TARGETS[@]}"; do
+  for entry in "${LIB_FIXED[@]}"; do
+    name="$(cut -d'|' -f2 <<<"$entry")"
     [ "$(basename "$f")" != "$name" ] \
       || die "Modul deploy/helpers/$name würde /usr/local/lib/wireguard-ops-cockpit/$name überschreiben, das dieses Skript fest installiert — nichts installiert."
   done
@@ -831,8 +859,7 @@ case "$COCKPIT_ROLE" in
     ;;
 esac
 
-install -m 755 -o root -g root "$COCKPIT_DIR/deploy/helpers/cockpit-capability-action" \
-  /usr/local/lib/wireguard-ops-cockpit/cockpit-capability-action.mjs
+install_lib cockpit-capability-action.mjs
 install -m 755 -o root -g root "$COCKPIT_DIR/deploy/helpers/cockpit-exact-file-replace" \
   /usr/local/sbin/cockpit-exact-file-replace
 install -m 755 -o root -g root "$COCKPIT_DIR/deploy/recovery/cockpit-break-glass" \
@@ -845,28 +872,20 @@ install -d -m 0700 -o root -g root "$STATE_DIR/self-update"
 install -d -m 0750 -o root -g root /var/log/wireguard-ops-cockpit-self-update
 install -m 755 -o root -g root "$COCKPIT_DIR/deploy/helpers/cockpit-self-update-action" \
   /usr/local/sbin/cockpit-self-update-action
-install -m 755 -o root -g root "$COCKPIT_DIR/deploy/helpers/cockpit-self-update-run" \
-  /usr/local/lib/wireguard-ops-cockpit/cockpit-self-update-run
+install_lib cockpit-self-update-run
 install -m 644 "$COCKPIT_DIR/deploy/systemd/wireguard-ops-cockpit-self-update@.service" \
   /etc/systemd/system/wireguard-ops-cockpit-self-update@.service
 # Sicherheitsnetz des Selbst-Updates (Kopie vor dem Update, Rückfall bei Fehler)
-# und dieses Skript selbst — der Runner ruft genau diese installierte Kopie.
-# Neues Inode (install in temp + mv): ein laufender bash liest sein altes Skript
-# weiter, auch wenn er sich gerade selbst ersetzt.
-for f in deploy/helpers/cockpit-self-update-snapshot deploy/lab0/homeserver-cockpit-deploy.sh; do
-  [ -f "$COCKPIT_DIR/$f" ] \
-    || die "$f fehlt im Checkout ($REPO_COMMIT) — Skript mit REPO_COMMIT=<merge-sha> erneut ausführen."
-  tgt="/usr/local/lib/wireguard-ops-cockpit/$(basename "$f")"
-  install -m 755 -o root -g root "$COCKPIT_DIR/$f" "$tgt.new-$$"
-  mv -f "$tgt.new-$$" "$tgt"
-done
+# und dieses Skript selbst — der Runner ruft genau diese installierte Kopie
+# (neues Inode: install_lib).
+install_lib cockpit-self-update-snapshot
+install_lib homeserver-cockpit-deploy.sh
 
 # Die eine Tür (doc/setup/host-run.md), wie auf dem VPS (vps-cockpit-deploy.sh, Tabelle):
 # Root-Helfer und die Unit, die Läufe nach einem Neustart fortsetzt.
 [ -f "$COCKPIT_DIR/deploy/helpers/cockpit-host-run" ] \
   || die "deploy/helpers/cockpit-host-run fehlt im Checkout ($REPO_COMMIT) — Skript mit REPO_COMMIT=<merge-sha> erneut ausführen."
-install -m 755 -o root -g root "$COCKPIT_DIR/deploy/helpers/cockpit-host-run" \
-  /usr/local/lib/wireguard-ops-cockpit/cockpit-host-run.mjs
+install_lib cockpit-host-run.mjs
 # Die Module der Helfer (Zustandsschritte, Rückweg-Regel, feste Grenzen des
 # Aufräum-Dienstes, …): jedes nicht ausführbare deploy/helpers/*.mjs, per Muster
 # statt Liste. Der alte Stand führt dieses Skript für den neuen aus; eine feste Liste
@@ -888,8 +907,7 @@ for f in deploy/helpers/cockpit-host-snapshot "deploy/$COCKPIT_ROLE/instance-rol
   [ -f "$COCKPIT_DIR/$f" ] \
     || die "$f fehlt im Checkout ($REPO_COMMIT) — Skript mit REPO_COMMIT=<merge-sha> erneut ausführen."
 done
-install -m 644 -o root -g root "$COCKPIT_DIR/deploy/helpers/cockpit-host-snapshot" \
-  /usr/local/lib/wireguard-ops-cockpit/cockpit-host-snapshot
+install_lib cockpit-host-snapshot
 install -d -m 0700 -o root -g root /var/lib/wireguard-ops-cockpit-host-snapshots
 install -m 600 -o root -g root "$COCKPIT_DIR/deploy/$COCKPIT_ROLE/instance-role.env" "$ENV_DIR/instance-role.env"
 
@@ -902,8 +920,7 @@ if [ "$COCKPIT_ROLE" = "lab0" ]; then
 id borg >/dev/null 2>&1 || die "Benutzer borg fehlt — der Aufräum-Dienst läuft als Besitzer des Repos."
 install -m 755 -o root -g root "$COCKPIT_DIR/deploy/helpers/cockpit-borg-retention" \
   /usr/local/sbin/cockpit-borg-retention
-install -m 755 -o root -g root "$COCKPIT_DIR/deploy/helpers/cockpit-borg-retention.mjs" \
-  /usr/local/lib/wireguard-ops-cockpit/cockpit-borg-retention.mjs
+install_lib cockpit-borg-retention.mjs
 install -m 644 "$COCKPIT_DIR/deploy/systemd/cockpit-borg-retention.service" \
   /etc/systemd/system/cockpit-borg-retention.service
 install -m 644 "$COCKPIT_DIR/deploy/systemd/cockpit-borg-retention.timer" \

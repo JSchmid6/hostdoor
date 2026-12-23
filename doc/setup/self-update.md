@@ -61,7 +61,7 @@ install -d -m 0750 -o root -g root /var/log/wireguard-ops-cockpit-self-update
 install -m 755 -o root -g root "$COCKPIT_DIR/deploy/helpers/cockpit-self-update-action" \
   /usr/local/sbin/cockpit-self-update-action
 install -m 755 -o root -g root "$COCKPIT_DIR/deploy/helpers/cockpit-self-update-run" \
-  /usr/local/lib/wireguard-ops-cockpit/cockpit-self-update-run
+  /usr/local/lib/wireguard-ops-cockpit/cockpit-self-update-run   # Lab0/box: install_lib cockpit-self-update-run
 install -m 644 "$COCKPIT_DIR/deploy/systemd/wireguard-ops-cockpit-self-update@.service" \
   /etc/systemd/system/wireguard-ops-cockpit-self-update@.service
 ```
@@ -89,8 +89,11 @@ replace `$LIB/cockpit-host-run.mjs`, the door's root helper that sudo runs
 through node, with bytes that are no change of `deploy/helpers/cockpit-host-run`.
 The VPS script compares every module target with the table (`helper_modules`
 stops with 73 before `save_targets`; the ERR trap checks the old commit out
-again), Lab0/box compare the module names with `LIB_FIXED_TARGETS` right after
-the checkout and stop before `npm ci` and before any install line. The runner's focus
+again), Lab0/box compare the module names with the table `LIB_FIXED` right after
+the checkout and stop before `npm ci` and before any install line. `LIB_FIXED`
+(source|name|mode) is the one source of Lab0's fixed targets in LIB, as `TABLE` is
+on the VPS: step 8 installs them only through `install_lib <name>`, which refuses
+a name outside the table (card t_d05e260d). The runner's focus
 area `host-door` takes the same pattern (`HELPER_MODULE_RE`). The first update
 that brings the pattern still runs the old, listed script; from the next one on,
 module and importer arrive together.
@@ -837,7 +840,10 @@ under the state directory — never a bare exit code.
   non-executable `deploy/helpers/*.mjs` by the pattern, none by its own line;
   the real `helper_modules` and the real Lab0 check run in a throwaway checkout
   (a module on a fixed target stops both, a free one passes), and
-  `LIB_FIXED_TARGETS` covers every fixed install target in LIB (t_c3cec8d8).
+  every fixed target in LIB comes from `LIB_FIXED` through `install_lib`; any other
+  statement naming LIB (indented, through a variable, `$LIB`/`${LIB}`) other than
+  creating the directory, removing, or the module pattern fails it (t_c3cec8d8,
+  t_d05e260d).
 - `sudo bash test/cockpit-self-update-snapshot.test.sh` — the snapshot helper
   against a fixture root: byte-, mode- and owner-exact restore of a changed
   footprint (changed, added, removed files, new helper and unit), secrets and
