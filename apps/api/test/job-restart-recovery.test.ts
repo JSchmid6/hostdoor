@@ -68,7 +68,7 @@ const changeRequest = { intent: changeIntent, evidence: [], allowedCapabilities:
 type Seed = (db: CockpitDatabase, ids: { sessionId: string; dbPath: string }) => void;
 
 // Seeds the database the way the API left it at the restart, then starts the API.
-async function restart(seedJobs: Seed, agentAnswer?: (request: Record<string, any>) => Record<string, unknown>) {
+async function restart(seedJobs: Seed, agentAnswer?: (request: Record<string, any>) => Record<string, unknown>, overrides: Partial<AppConfig> = {}) {
   const dir = mkdtempSync(path.join(tmpdir(), "job-restart-"));
   cleanup.push(() => rmSync(dir, { recursive: true, force: true }));
   const seed = new CockpitDatabase(path.join(dir, "cockpit.sqlite"));
@@ -94,7 +94,7 @@ async function restart(seedJobs: Seed, agentAnswer?: (request: Record<string, an
       ? { ok: true, output: "The hermes container runs image 0240fa4a and is healthy." }
       : { ok: true, output: "VERIFICATION_STATUS: passed\nEVIDENCE: container up\nREASON: done" }));
   const app = await createApp({
-    config: config(dir, { executorBrokerSocket: path.join(dir, "executor.sock"), executorBrokerSecret: BROKER_SECRET, agentBrokerSocket: path.join(dir, "agent.sock"), runnerBrokerSocket: path.join(dir, "agent.sock") }),
+    config: config(dir, { executorBrokerSocket: path.join(dir, "executor.sock"), executorBrokerSecret: BROKER_SECRET, agentBrokerSocket: path.join(dir, "agent.sock"), runnerBrokerSocket: path.join(dir, "agent.sock"), ...overrides }),
     hostRunReviewRunner: async () => "VERDICT: pass\nNOTES: routine switch",
     hostRunPollMs: 10,
   });
@@ -266,5 +266,17 @@ describe("Hermes jobs across an API restart", () => {
     make("other-runbook", { explanation: planning(changeIntent) });
     const busy = await flow.app.inject({ method: "GET", url: "/api/health" });
     expect(busy.json().jobs).toEqual({ active: 2, phases: { planning: 2 } });
+  });
+
+  // Der Schalter kommt auf den Hosts aus dem Drop-in zz-plan-review.conf; eine
+  // EnvironmentFile kann ihn überstimmen. Gemessen wird der wirksame Stand
+  // (Karte t_b1d32bef), ohne Anmeldung und ohne eine Geheimnis-Datei zu lesen.
+  it("reports the effective plan-review switch on /api/health", async () => {
+    for (const [planReview, shown] of [[true, "on"], [false, "off"], [undefined, "off"]] as const) {
+      const flow = await restart(() => undefined, undefined, { planReview });
+      const health = await flow.app.inject({ method: "GET", url: "/api/health" });
+      expect(health.statusCode).toBe(200);
+      expect(health.json().security.planReview).toBe(shown);
+    }
   });
 });

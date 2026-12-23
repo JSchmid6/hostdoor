@@ -46,7 +46,9 @@ export interface AppConfig {
   decisionCards?: boolean;
   // Syntaxtest, Plan-Vorschau und Abstimmung vor dem Türsteher (Karte t_24e34c29,
   // doc/setup/host-run.md 2d): COCKPIT_PLAN_REVIEW=on schaltet sie ein; Vorgabe
-  // aus, dann läuft ein host-run-Manifest wie bisher direkt zum Türsteher.
+  // aus, dann läuft ein host-run-Manifest wie bisher direkt zum Türsteher. Auf
+  // den Hosts setzt es das API-Drop-in zz-plan-review.conf aus den Deploys
+  // (Karte t_b1d32bef), nicht api.env; /api/health zeigt den wirksamen Stand.
   planReview?: boolean;
   // Package source of the host door (card t_d7d34cf5, doc/setup/host-run.md 2c):
   // the operator's Forgejo, read with a read-only token from forgejo.env (root-

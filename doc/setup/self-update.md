@@ -205,7 +205,8 @@ an update changes: `deploy/helpers/cockpit-self-update-snapshot`.
 **Footprint** (what `deploy/lab0/homeserver-cockpit-deploy.sh` writes): the
 checkout `/opt/wireguard-ops-cockpit` with build output and `node_modules`,
 `/usr/local/lib/wireguard-ops-cockpit` (helpers, runner, the deploy script
-itself), the web root, the API drop-in directory, `/usr/local/sbin/cockpit-*`,
+itself), the web root, the API drop-in directory (`brokers.conf`, `api-keys.conf`,
+`zz-plan-review.conf`), `/usr/local/sbin/cockpit-*`,
 `/etc/systemd/system/wireguard-ops-cockpit-*.service`, the retention
 service/timer, `/etc/sudoers.d/cockpit-executor`, the nginx site and its wg0
 drop-in, the agent's opencode config and `self-update/state.json`, plus the
@@ -889,7 +890,10 @@ PHP helpers, service, disk, exact-file-replace, Nextcloud app/context,
 dienste-update, self-update action and runner, VPS snapshot, WordPress update,
 GitLab rootless-DinD policy, the host door),
 the sudoers file (checked with `visudo -cf` before and `visudo -c` after), the
-four service units and the API's broker drop-in, the email-archive auto-deploy
+four service units and the API's drop-ins `brokers.conf` and `zz-plan-review.conf`
+(`COCKPIT_PLAN_REVIEW`, `doc/setup/host-run.md` 2d; the way back is the value `off` in the
+file, never dropping the table line, which would leave the installed drop-in behind), the
+email-archive auto-deploy
 service/timer, the
 self-update unit template, the web unit and this script, plus
 `/etc/wireguard-ops-cockpit/self-update.env`. Besides the table it writes only
@@ -897,7 +901,7 @@ self-update unit template, the web unit and this script, plus
 below its own `self-update/` (0700) that it removes on success; the service
 user's data directory `/var/lib/wireguard-ops-cockpit` (wgops, 0750) is never
 changed. VPS-specific service settings live in drop-ins
-(`*.service.d/`) and are not touched. `homeserver-cockpit-deploy.sh` is Lab0's
+(`*.service.d/`) and are not touched, except the table's own drop-ins named above. `homeserver-cockpit-deploy.sh` is Lab0's
 and is not installed here.
 
 **Pinned Node runtime:** the version comes from the deployed commit's

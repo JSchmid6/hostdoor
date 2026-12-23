@@ -1714,6 +1714,9 @@ export async function createApp(options: AppOptions = {}) {
       runnerIsolation: Boolean(config.runnerBrokerSocket && existsSync(config.runnerBrokerSocket)),
       typedExecutor: Boolean(config.executorBrokerSocket && existsSync(config.executorBrokerSocket)),
       telegramApproval: telegramApproval !== null,
+      // Wirksamer Stand des Schalters (host-run.md 2d): eine EnvironmentFile kann
+      // das Drop-in still überstimmen; gemessen wird hier, nicht in api.env.
+      planReview: config.planReview ? "on" : "off",
       warning: config.opencodeModel === config.safetyOpencodeModel
         ? "Planner and safety reviewer use the same configured model; role isolation remains, but correlated errors are more likely."
         : null,

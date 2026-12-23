@@ -488,7 +488,12 @@ nicht gefunden (Rückgabe 0 für alle Schritte und Checks, belegt im Test); der 
 Python *im* Shell-Text. Konzept und Entscheidungen: Wissensseite „Cockpit: Plan-Vorschau,
 Syntaxtest und Abstimmung vor der Freigabe“.
 
-Schalter `COCKPIT_PLAN_REVIEW` (in `api.env`, Vorgabe `off`). Aus: der Weg ist bit-gleich zum
+Schalter `COCKPIT_PLAN_REVIEW` (Vorgabe im Code `off`). Auf den Hosts setzt ihn seit Karte
+t_b1d32bef das API-Drop-in `deploy/systemd/wireguard-ops-cockpit-api-plan-review.conf`, das beide
+Deploys als `/etc/systemd/system/wireguard-ops-cockpit-api.service.d/zz-plan-review.conf`
+installieren (VPS-Tabelle, Lab0/Box Abschnitt 7) — versioniert, geprüft wie jedes Selbst-Update,
+übersteht Neustarts; nicht mehr `api.env` und nie ein Host-Lauf („Einstellungen des Cockpits
+gehören ins geprüfte Selbstupdate“). Aus: der Weg ist bit-gleich zum
 bisherigen, kein neues Feld am Job, `planReview: true` in einer Bestellung wird mit 400
 abgewiesen (statt still ohne Abstimmung zu laufen). An: für **jedes** host-run-Manifest, nach dem
 Parsen und vor `reviewHostRun`, in dieser Reihenfolge:
@@ -552,8 +557,26 @@ Parsen und vor `reviewHostRun`, in dieser Reihenfolge:
 
 Türsteher, Policy, Backup- und Risiko-Riegel, Envelope, Verifier und Jochens Klick sind nicht
 verändert; der Syntaxtest ist keine Sicherheitsentscheidung, sondern ein Stopp für ein kaputtes
-Manifest. Ausrollen: Schalter je Instanz in `api.env`; der Token von James braucht den neuen
-Scope (`deploy/config/automation-scopes.json` gilt nur für neu angelegte Konten).
+Manifest. Der Token von James braucht den neuen Scope (`deploy/config/automation-scopes.json`
+gilt nur für neu angelegte Konten).
+
+**Schalter, Vorrang und Rückweg (Karte t_b1d32bef).**
+- Wert: die eine Zeile `Environment=COCKPIT_PLAN_REVIEW=on|off` im Drop-in; ausgerollt per
+  Selbst-Update (`self.update`) auf VPS, Lab0 und Box.
+- Vorrang: systemd lässt jeden Wert aus einer `EnvironmentFile=` der Unit ein `Environment=`
+  überstimmen, gleich in welchem Drop-in (systemd.exec(5)). Die API-Unit liest
+  `/opt/wireguard-ops-cockpit/.env`, auf Lab0/Box zusätzlich `/etc/wireguard-ops-cockpit/api.env`
+  (`api-keys.conf`), dazu `instance-role.env`, `forgejo.env`, `telegram.env`. Kein Deploy und kein
+  Helfer schreibt die Variable in eine davon, die Vorlagen `.env.example`/`.env.vps.example`
+  enthalten nur einen Hinweis, keinen Wert (`apps/api/test/plan-review-dropin.test.ts` hält das fest).
+- Restrisiko: eine von Hand gepflegte Host-`.env`/`api.env` mit der Zeile überstimmt das Drop-in
+  still. Geprüft wird das nicht durch Lesen dieser Dateien, sondern gemessen: **nach dem Ausrollen**
+  `curl -s http://127.0.0.1:3001/api/health` (ohne Anmeldung; Lab0/Box auch über nginx) muss
+  `"security":{…,"planReview":"on",…}` zeigen. Zeigt es `off`, steht der Wert in einer Env-Datei —
+  das ist Jochens Hand-Eingriff, kein Host-Lauf.
+- Rückweg: den Wert im Drop-in auf `off` setzen und ausrollen (ein Commit). Die Datei **bleibt** in
+  beiden Deploys: aus der Tabelle gestrichen, bliebe das installierte Drop-in auf dem Host stehen
+  (der VPS-Rückfall nimmt nur zurück, was die Tabelle eines Laufs kennt).
 
 ## 3. Tür
 
