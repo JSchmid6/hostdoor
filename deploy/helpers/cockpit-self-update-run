@@ -117,6 +117,12 @@ UPDATE_MECHANISM_FILES = (
     "deploy/systemd/wireguard-ops-cockpit-self-update@.service",
     # The API half of the review (prompt, evidence, policy, reviewed-hash binding).
     "apps/api/src/update-review.ts",
+    "apps/api/src/update-review-types.ts",
+    "apps/api/src/update-review-diff.ts",
+    "apps/api/src/update-review-layout.ts",
+    "apps/api/src/update-review-answer.ts",
+    "apps/api/src/update-review-second.ts",
+    "apps/api/src/update-review-staging.ts",
     "apps/api/src/update-review-prompt.ts",
 )
 # Hunk-precise focus: path -> (kind, guarantees, function names).

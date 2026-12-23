@@ -8,8 +8,8 @@ exact lines the deploy script must carry so the next manual rollout installs it.
 
 Changing `deploy/helpers/cockpit-host-run`,
 `cockpit-borg-retention-rules.*`, `cockpit-state-steps.*`, `cockpit-return-path.*`, `cockpit-self-update-*`,
-`cockpit-dienste-update-action`, `apps/api/src/update-review.ts`,
-`update-review-prompt.ts`, `host-run.ts`, `hermes-security.ts` or this file:
+`cockpit-dienste-update-action`, `apps/api/src/update-review.ts` and its modules
+`update-review-*.ts` (`update-review-prompt.ts` among them), `host-run.ts`, `hermes-security.ts` or this file:
 
 1. Read this file completely, in particular
    [The guarantees and the one door](#the-guarantees-and-the-one-door) (G1–G10), and the approval
@@ -350,7 +350,7 @@ Flow of a Hermes change job whose plan contains `self.update <sha>` lines:
    | kind | guarantee | what |
    | --- | --- | --- |
    | `sudoers-additions` | G4 | added non-comment lines in `deploy/sudoers/*` (`#include`/`#includedir` count as directives) |
-   | `update-mechanism` | G7 | the self-update helper, runner, snapshot helper, Lab0 deploy script, unit, `update-review.ts`, `update-review-prompt.ts` |
+   | `update-mechanism` | G7 | the self-update helper, runner, snapshot helper, Lab0 deploy script, unit, `update-review.ts`, its modules `update-review-{types,diff,layout,answer,second,staging}.ts`, `update-review-prompt.ts` |
    | `envelope-signing` | G2 | hunks touching `signEnvelope`, `verifyExecutionEnvelopeSignature`, `approveExecutionEnvelope`, `createExecutionEnvelope`, `validateExecutionEnvelope`, and `verifyEnvelope` in the capability helper |
    | `broker-validation` | G3 | hunks touching `validateRequest`/`signature` in the executor broker |
    | `host-door` | G2/G5/G6/G9/G10 | the general door: `apps/api/src/host-run.ts`, `deploy/helpers/cockpit-host-run`, every helper module `deploy/helpers/*.mjs` (by pattern, card t_51bf42a2: retention bounds, state steps, return path, and any new one), the host-run resume unit, Lab0's net `cockpit-host-snapshot` and the three deploy-installed role files `deploy/{vps,lab0,box}/instance-role.env` |
@@ -575,7 +575,7 @@ Flow of a Hermes change job whose plan contains `self.update <sha>` lines:
 
 **Second review: a report instead of a stop** (operator decision 07.11.2026,
 „ja alles“, point 4b; `verifySecondReview`, `secondReviewCovers` in
-`update-review.ts`). The same diff used to be judged twice — by the Opus second
+`update-review-second.ts`). The same diff used to be judged twice — by the Opus second
 review of the pull request and by this review — and the second judgement
 stopped twice on what the first had already cleared (PR #64, t_ff43a907). When a
 self-update review comes to `finding` or `incomplete`, the running Cockpit looks
