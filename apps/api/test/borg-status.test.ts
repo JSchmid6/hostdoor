@@ -437,6 +437,72 @@ describe("createBorgStatusService", () => {
     expect(view.note).toContain("timed out");
     expect(view.borg?.lastRun.result).toBe("success");
   });
+
+  // Vorfall 20.12.2026 (Job df4d41bb): Die vorige Messung endete mit Befund (rc 2,
+  // während des Backups), die neue dauerte länger als die Anzeige wartet. Mit
+  // waitMs kommt der Stand VOR der Messung zurück; die Riegel-Entscheidung im Job
+  // braucht den Stand NACH ihr — dafür ist settle.
+  const slowAfterFinding = () => {
+    let clock = 0;
+    let call = 0;
+    const service = createBorgStatusService({
+      readReport: async () => {
+        call += 1;
+        if (call === 1) throw new Error(`borg status failed (exit 2)\n${VPS_BLOCK}`);
+        await new Promise((resolve) => setTimeout(resolve, 80));
+        return VPS_BLOCK;
+      },
+      now: () => clock,
+      maxWaitMs: 20,
+    });
+    return { service, advance: (ms: number) => { clock += ms; } };
+  };
+
+  it("waitMs liefert bei einer langsamen Messung den alten Stand samt Befund (nur für Anzeigen)", async () => {
+    const { service, advance } = slowAfterFinding();
+    expect((await service.measure({ waitMs: 1000, force: true })).note).toMatch(/^Messung mit Befund:/);
+    advance(50 * 60_000);
+    const view = await service.measure({ waitMs: 1000, force: true });
+    expect(view.measuring).toBe(true);
+    expect(view.note).toMatch(/^Messung mit Befund:/);
+    await new Promise((resolve) => setTimeout(resolve, 120));
+    expect(service.view().note).toBeNull();
+  });
+
+  it("settle wartet die ganze Messung ab und liefert den Stand danach, nicht davor", async () => {
+    const { service, advance } = slowAfterFinding();
+    await service.measure({ waitMs: 1000, force: true });
+    advance(50 * 60_000);
+    const view = await service.measure({ force: true, settle: true });
+    expect(view.measuring).toBe(false);
+    expect(view.state).toBe("fresh");
+    expect(view.note).toBeNull();
+    expect(view.borg?.lastRun.result).toBe("success");
+  });
+
+  it("settle schließt sich einer laufenden Messung an, statt eine zweite zu starten", async () => {
+    let reads = 0;
+    const service = createBorgStatusService({
+      readReport: async () => { reads += 1; await new Promise((resolve) => setTimeout(resolve, 60)); return VPS_BLOCK; },
+      maxWaitMs: 10,
+    });
+    const display = service.measure({ waitMs: 1000, force: true });
+    const decision = await service.measure({ force: true, settle: true });
+    await display;
+    expect(reads).toBe(1);
+    expect(decision.state).toBe("fresh");
+  });
+
+  it("settle endet auch, wenn die Messung scheitert, und nennt den Grund", async () => {
+    const service = createBorgStatusService({
+      readReport: async () => { await new Promise((resolve) => setTimeout(resolve, 30)); throw new Error("executor broker timed out"); },
+      maxWaitMs: 10,
+    });
+    const view = await service.measure({ force: true, settle: true });
+    expect(view.measuring).toBe(false);
+    expect(view.state).toBe("failed");
+    expect(view.note).toContain("timed out");
+  });
 });
 
 describe("createBorgStatusService — Mindestabstand und Logzeile", () => {

@@ -167,6 +167,11 @@ interface AppOptions {
   // Senke für die Zeile je gestarteter Borg-Messung. Vorgabe ist stdout (das
   // Journal der API); Tests fangen die Zeile damit ab.
   borgStatusLog?: (line: string) => void;
+  // Obergrenze, die eine Anzeige-Anfrage auf eine Messung wartet (Vorgabe 25 s).
+  // Die Riegel-Entscheidung im Job wartet unabhängig davon die ganze Messung ab;
+  // Tests verkürzen die Grenze, um eine Messung „länger als die Anzeige wartet“
+  // nachzustellen.
+  borgStatusMaxWaitMs?: number;
   // Der Aufräum-Dienst auf Lab0 (`borg.retention.*`, doc/setup/borg-retention.md).
   // Vorgabe ist der typisierte Executor-Weg; Tests geben die Helfer-Ausgabe vor.
   borgRetentionRunner?: (action: string, target: string) => Promise<string>;
@@ -866,7 +871,7 @@ export async function createApp(options: AppOptions = {}) {
   // nichts wird verändert; die Herkunft jedes Werts steht in der Antwort.
   const borgStatus = createBorgStatusService({
     ttlMs: BORG_STATUS_TTL_MS,
-    maxWaitMs: BORG_STATUS_REQUEST_WAIT_MS,
+    maxWaitMs: options.borgStatusMaxWaitMs ?? BORG_STATUS_REQUEST_WAIT_MS,
     minIntervalMs: BORG_STATUS_MIN_INTERVAL_MS,
     log: options.borgStatusLog ?? ((line) => console.log(line)),
     readReport: options.borgStatusReader || (async () => {
@@ -3037,8 +3042,12 @@ export async function createApp(options: AppOptions = {}) {
         // Backup bolt (Jochen 16.12.2026): on the VPS a mutating run without a
         // young backup waits for the operator here, not as preflight_failed in
         // the helper — only then does the job reach the approval click.
+        // `settle`: the decision waits for the forced measurement itself (the
+        // status unit takes ~30 s while Lab0 is off, longer than the display's
+        // 25 s cap); otherwise it would read the state from BEFORE the
+        // measurement (incident 20.12.2026, job df4d41bb).
         const returnPath = hostRun.mutates && config.instanceRole === "vps"
-          ? hostRunReturnPath(await borgStatus.measure({ force: true, waitMs: BORG_STATUS_REQUEST_WAIT_MS }))
+          ? hostRunReturnPath(await borgStatus.measure({ force: true, settle: true }))
           : null;
         policy = hostRunPolicy(hostRun, hostRunReview, returnPath);
         if (intentHostRunNote) policy = { ...policy, evidence: [...policy.evidence, intentHostRunNote] };
