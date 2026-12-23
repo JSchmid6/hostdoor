@@ -1152,6 +1152,13 @@ hebt. Der Normalfall ist Durchlaufen. Das gilt für beide Prüfungen: den Türst
   ohne Abstimmung; Doppelantwort; `so_nicht`/`nachschaerfen` ziehen zurück, Runde 3 wird nicht
   angeboten; fremdes Konto, Admin, falscher Status; Fristablauf per Antwort und per Takt; ohne
   `operation`, Planer-Plan).
+- `apps/api/test/plan-review-dropin.test.ts` (Abschnitt 2d, Karte t_b1d32bef): keine aktive
+  `COCKPIT_PLAN_REVIEW`-Zeile in den `.env`-Vorlagen, die Variable in keinem Deploy-Skript und keiner
+  anderen Unit, das Drop-in setzt genau `Environment=COCKPIT_PLAN_REVIEW=on|off` ohne
+  `EnvironmentFile=`, beide Deploys installieren es als `…/wireguard-ops-cockpit-api.service.d/zz-plan-review.conf`
+  (die Box mit demselben Skript); `apps/api/test/job-restart-recovery.test.ts`: `/api/health` meldet
+  `security.planReview` `on`/`off`; `test/vps-cockpit-deploy.test.sh`: Drop-in installiert und beim
+  Rückfall wieder weg.
 - `apps/api/test/host-run.test.ts`: Manifest, Fokus (der `/etc/apt`-Fall stoppt nicht mehr),
   Prompt, Belegprüfung, Entscheidung, Ergebnis; Code aus geprüften Repos (Pfade, Helfer-Antwort,
   Nachweis aus der Job-Datenbank, Stand-Gründe, Budget, Belege auf `F<n>:L<zeile>`).
