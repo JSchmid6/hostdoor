@@ -51,14 +51,40 @@ function boxInstalled(): Installed {
   return lab0Installed((text) => text.replace(/^if \[ "\$COCKPIT_ROLE" = "lab0" \]; then\n[\s\S]*?^fi\b[^\n]*\n/gm, ""));
 }
 
+// Lab0/box: die festen Ziele in LIB stehen in einer Tabelle (LIB_FIXED, Quelle|Name|Modus),
+// Schritt 8 installiert sie per `install_lib <Name>` (Karte t_d05e260d).
+function lab0FixedTable(text: string): Map<string, string> {
+  const from = text.indexOf("\nLIB_FIXED=(\n");
+  const block = text.slice(from, text.indexOf("\n)\n", from));
+  return new Map([...block.matchAll(/^\s*"([^"|]+)\|([^"|]+)\|\d+"/gm)].map((m) => [m[2], m[1]]));
+}
+
 function lab0Installed(filter: (text: string) => string = (text) => text): Installed {
-  const text = filter(readFileSync(join(REPO, "deploy/lab0/homeserver-cockpit-deploy.sh"), "utf8"));
+  const full = readFileSync(join(REPO, "deploy/lab0/homeserver-cockpit-deploy.sh"), "utf8");
+  const table = lab0FixedTable(full);
+  const text = filter(full);
   const out: Installed = new Map();
-  const re = /^install\b[^\n]*"\$COCKPIT_DIR\/([^"]+)"\s*\\\n\s*(\S+)/gm;
-  for (const m of text.matchAll(re)) {
-    if (m[2].startsWith(`${LIB}/`)) out.set(m[2].slice(LIB.length + 1), m[1]);
+  for (const m of text.matchAll(/^\s*install_lib (\S+)\s*$/gm)) {
+    if (table.has(m[1])) out.set(m[1], table.get(m[1])!);
   }
   return withModules(text, LAB0_MODULE_LOOP, out);
+}
+
+// Jede Anweisung (Fortsetzungszeilen zusammengefügt, Kommentare und Meldungstexte
+// entfernt), die LIB nennt — als Pfad oder als $LIB/${LIB} —, außerhalb von install_lib:
+// erlaubt sind nur das Anlegen des Verzeichnisses, Entfernen (Rückbau) und die eine
+// Zeile des Musters für die Module. Alles andere wäre eine feste Installation an der
+// Tabelle vorbei — auch eingerückt oder über eine Variable (tgt=…, $LIB/x).
+function lab0LibWritesOutsideTable(text: string): string[] {
+  const body = text.indexOf("\ninstall_lib() {\n");
+  const rest = body < 0 ? text : text.slice(0, body) + text.slice(text.indexOf("\n}\n", body) + 2);
+  const statements = rest.split("\n").filter((line) => !/^\s*#/.test(line)).join("\n")
+    .replace(/\\\n\s*/g, " ")
+    .replace(/\b(die|echo|log)\s+"(?:[^"\\]|\\.)*"/g, "$1 MELDUNG")
+    .split("\n").map((line) => line.trim());
+  const moduleLine = `install -m 644 -o root -g root "$f" "${LIB}/$(basename "$f")"`;
+  return statements.filter((line) => line.includes(LIB) || /\$\{?LIB\b/.test(line))
+    .filter((line) => !/^install -d\b/.test(line) && !/^rm\b/.test(line) && line !== moduleLine);
 }
 
 function relativeImports(source: string): string[] {
@@ -174,7 +200,7 @@ describe("Module der Helfer überschreiben kein festes Ziel (Befund B1, Karte t_
   };
   const lab0Check = (modules: string[]) => {
     const dir = checkout(modules);
-    const check = between(lab0, "LIB_FIXED_TARGETS=(", "\n  done\ndone\n");
+    const check = between(lab0, "LIB_FIXED=(", "\n  done\ndone\n");
     try {
       return bash([`COCKPIT_DIR=${JSON.stringify(dir)}`, 'die() { echo "FEHLER: $*" >&2; exit 1; }', check, "echo frei"].join("\n"), dir);
     } finally { rmSync(dir, { recursive: true, force: true }); }
@@ -208,18 +234,43 @@ describe("Module der Helfer überschreiben kein festes Ziel (Befund B1, Karte t_
     expect(free.stdout).toContain("frei");
   });
 
-  it("Lab0: die Prüfung läuft direkt nach dem Checkout, vor jeder Installation, und kennt jedes feste Ziel in LIB", () => {
-    const check = lab0.indexOf("LIB_FIXED_TARGETS=(");
+  it("Lab0: die Prüfung läuft direkt nach dem Checkout, vor jeder Installation", () => {
+    const check = lab0.indexOf("LIB_FIXED=(");
     expect(check).toBeGreaterThan(lab0.indexOf('checkout --quiet --detach "$REPO_COMMIT"'));
     expect(check).toBeLessThan(lab0.indexOf("npm ci --no-audit"));
     expect(check).toBeLessThan(lab0.indexOf("\n# 6) Secrets"));
-    const listed = new Set(between(lab0, "LIB_FIXED_TARGETS=(", ")").slice("LIB_FIXED_TARGETS=(".length, -1).split(/\s+/).filter(Boolean));
-    // Feste install-Zeilen nach LIB (ohne das Muster) und die for-Schleife mit tgt=…/$(basename "$f").
-    const fixed = new Set([...lab0.matchAll(/^install\b[^\n]*"\$COCKPIT_DIR\/[^"]+"\s*\\\n\s*\/usr\/local\/lib\/wireguard-ops-cockpit\/(\S+)/gm)].map((m) => m[1]));
-    for (const m of lab0.matchAll(/^for f in ([^;\n]+); do\n(?:[^\n]*\n){0,3}?\s*tgt="\/usr\/local\/lib\/wireguard-ops-cockpit\/\$\(basename "\$f"\)"/gm)) {
-      for (const source of m[1].split(/\s+/)) fixed.add(basename(source));
-    }
-    expect([...fixed]).toEqual(expect.arrayContaining(["cockpit-host-run.mjs", "cockpit-capability-action.mjs", "homeserver-cockpit-deploy.sh"]));
-    expect([...fixed].filter((name) => !listed.has(name))).toEqual([]);
+  });
+
+  // N1 der Zweitprüfung von PR #144 (Karte t_d05e260d): die Liste der festen Ziele ist
+  // keine Abschrift der install-Zeilen mehr, sondern deren einzige Quelle.
+  it("Lab0: jedes feste Ziel in LIB kommt aus LIB_FIXED, keines an der Tabelle vorbei", () => {
+    const table = lab0FixedTable(lab0);
+    expect([...table.keys()]).toEqual(expect.arrayContaining(["cockpit-host-run.mjs", "cockpit-capability-action.mjs", "homeserver-cockpit-deploy.sh"]));
+    const calls = [...lab0.matchAll(/^\s*install_lib (\S+)\s*$/gm)].map((m) => m[1]);
+    expect(calls.filter((name) => !table.has(name))).toEqual([]);
+    expect([...table.keys()].filter((name) => !calls.includes(name))).toEqual([]);
+    expect(lab0LibWritesOutsideTable(lab0)).toEqual([]);
+  });
+
+  it.each([
+    ["eingerückt", 'if true; then\n  install -m 755 -o root -g root "$COCKPIT_DIR/deploy/helpers/x" \\\n    /usr/local/lib/wireguard-ops-cockpit/x.mjs\nfi\n'],
+    ["über eine Variable", 'tgt="/usr/local/lib/wireguard-ops-cockpit/x.mjs"\ninstall -m 755 "$COCKPIT_DIR/deploy/helpers/x" "$tgt"\n'],
+    ["über $LIB", 'LIB=/usr/local/lib/wireguard-ops-cockpit\n'],
+    ["über ${LIB}/…", '  cp "$COCKPIT_DIR/deploy/helpers/x" "${LIB}/x.mjs"\n'],
+    ["Umleitung hinter einer Meldung", '  echo "neu" > /usr/local/lib/wireguard-ops-cockpit/x.mjs\n'],
+  ])("Lab0: eine feste Installation ohne Tabelleneintrag fällt auf (%s)", (_name, line) => {
+    const at = lab0.indexOf("install_lib cockpit-host-run.mjs\n");
+    expect(at).toBeGreaterThan(0);
+    expect(lab0LibWritesOutsideTable(lab0.slice(0, at) + line + lab0.slice(at)).length).toBeGreaterThan(0);
+  });
+
+  it("Lab0: install_lib kennt nur Namen aus LIB_FIXED", () => {
+    const dir = mkdtempSync(join(tmpdir(), "n1-"));
+    const fn = between(lab0, "LIB_FIXED=(", "\n}\n");
+    try {
+      const run = bash([`COCKPIT_DIR=${JSON.stringify(dir)}`, 'die() { echo "FEHLER: $*" >&2; exit 1; }', fn, "install_lib cockpit-fremd.mjs"].join("\n"), dir);
+      expect(run.status).toBe(1);
+      expect(run.stderr).toContain("install_lib: cockpit-fremd.mjs steht nicht in LIB_FIXED");
+    } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 });

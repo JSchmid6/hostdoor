@@ -169,7 +169,7 @@ nur für die Rolle lab0; ein Selbst-Update startet die installierte Kopie unter
 
 ```bash
 install -m 755 -o root -g root "$COCKPIT_DIR/deploy/helpers/cockpit-borg-retention" /usr/local/sbin/cockpit-borg-retention
-install -m 755 -o root -g root "$COCKPIT_DIR/deploy/helpers/cockpit-borg-retention.mjs" /usr/local/lib/wireguard-ops-cockpit/cockpit-borg-retention.mjs
+install_lib cockpit-borg-retention.mjs   # Eintrag in LIB_FIXED (755, Ziel in LIB), Karte t_d05e260d
 # cockpit-borg-retention-rules.mjs (644) kommt seit Karte t_51bf42a2 über das Muster für die
 # Module der Helfer (jedes nicht ausführbare deploy/helpers/*.mjs), für alle Rollen.
 install -m 644 "$COCKPIT_DIR/deploy/systemd/cockpit-borg-retention.service" /etc/systemd/system/cockpit-borg-retention.service
