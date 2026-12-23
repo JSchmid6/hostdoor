@@ -132,7 +132,8 @@ import {
   type ReviewedFile,
 } from "./host-run.js";
 import { forgejoApiFetch, loadHostRunPackage, type ForgejoFetch, type PackageSource } from "./host-run-package.js";
-import { checkHostRunSyntax, hostRunPlanPreview, syntaxFindingText } from "./host-run-syntax.js";
+import { hostRunPlanPreview } from "./host-run-plan-preview.js";
+import { checkHostRunSyntax, syntaxFindingText } from "./host-run-syntax.js";
 import { createTelegramApproval, telegramBotCall, type TelegramCall } from "./telegram-approval.js";
 
 interface AppOptions {
@@ -335,7 +336,9 @@ interface ChangeRequest extends ResearchRequest {
   planReview?: true;
   // James hat "passt" gesagt: der Job geht ohne erneute Abstimmung zum Türsteher.
   // Keine Freigabe — Envelope, Policy und Riegel bleiben, wie sie sind.
-  planReviewPassed?: { at: string; actorId: string; round: number };
+  // manifestHash: der Hash des Manifests, über das abgestimmt wurde; beim
+  // Weiterlaufen muss das Manifest genau diesen Hash haben (H5, t_913be6c4).
+  planReviewPassed?: { at: string; actorId: string; round: number; manifestHash?: string };
 }
 
 type JobSession = NonNullable<ReturnType<CockpitDatabase["getSessionRuntimeTargetForActor"]>>;
@@ -2849,8 +2852,19 @@ export async function createApp(options: AppOptions = {}) {
         ["Fix the named step and line of the manifest and order again; nothing ran and no model was asked."],
         "Correct the manifest (a script file instead of a long one-liner) and submit a new job.");
     }
+    // Nach "passt": nur genau das Manifest, über das abgestimmt wurde, läuft
+    // weiter; fehlt der Hash oder weicht er ab, Stopp (fail-closed, H5, t_913be6c4).
+    if (request.planReviewPassed) {
+      const voted = request.planReviewPassed.manifestHash;
+      const current = hostRunManifestHash(hostRun);
+      if (voted === current) return gate;
+      return stop("hermes.host_run.plan_review_mismatch",
+        "The manifest to continue is not the one the plan review was answered for (manifest hash differs or is missing); nothing ran.",
+        { votedManifestHash: voted ?? null, manifestHash: current, round: request.planReviewPassed.round },
+        ["Order the job again; the plan review starts over with the manifest that is to run."], "Submit a new job with the intended manifest.");
+    }
     // planReview kommt hier nur mit einem Manifest aus dem Intent an (runChangeJob).
-    if (!request.planReview || request.planReviewPassed) return gate;
+    if (!request.planReview) return gate;
     const breakerKey = request.breakerKey ?? breakerKeyFor(request.operation, intent);
     const rejected = planReviewRejections(breakerKey);
     if (rejected >= PLAN_REVIEW_MAX_ROUNDS) {
@@ -2896,7 +2910,10 @@ export async function createApp(options: AppOptions = {}) {
   }
 
   // Im Takt des Schedulers: wartende Abstimmungen über ihrer Frist verfallen.
+  // Nur mit COCKPIT_PLAN_REVIEW=on (H8, t_913be6c4); aus entsteht kein
+  // wartender Job, und ein Rest aus der Zeit davor verfällt bei der Antwort (409).
   function expireDuePlanReviews(): void {
+    if (!config.planReview) return;
     for (const job of database.listJobsByStatus("hermes-change", "blocked_plan_review")) {
       if (planReviewExpired(job)) lapsePlanReview(job);
     }
@@ -3724,7 +3741,8 @@ export async function createApp(options: AppOptions = {}) {
       });
       return { job: withdrawn };
     }
-    const passed: ChangeRequest = { ...request0!, planReviewPassed: { at, actorId: actor.id, round } };
+    const votedHash = typeof planReview.manifestHash === "string" ? planReview.manifestHash : undefined;
+    const passed: ChangeRequest = { ...request0!, planReviewPassed: { at, actorId: actor.id, round, ...(votedHash ? { manifestHash: votedHash } : {}) } };
     const queued = updateHermesJob(job.id, "running", explanation({
       phase: "queued", intent,
       reason: "The orderer confirmed the plan preview (passt, no approval); the doorkeeper reviews the plan as usual.",

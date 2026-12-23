@@ -493,20 +493,40 @@ bisherigen, kein neues Feld am Job, `planReview: true` in einer Bestellung wird 
 abgewiesen (statt still ohne Abstimmung zu laufen). An: für **jedes** host-run-Manifest, nach dem
 Parsen und vor `reviewHostRun`, in dieser Reihenfolge:
 
-1. **Syntaxtest** (`apps/api/src/host-run-syntax.ts`, rein statisch, nichts aus dem Plan wird
-   ausgeführt): je `run` von Schritten und Checks `/bin/bash --noprofile --norc -n` (Skript über
-   stdin, leere Umgebung, 5 s), dazu das Python darin per `ast.parse` (`python3 -I -S`, Code als
+1. **Syntaxtest** (`apps/api/src/host-run-syntax.ts`, Zerleger `host-run-shell-split.ts`, rein
+   statisch, nichts aus dem Plan wird ausgeführt): je `run` von Schritten und Checks
+   `/bin/bash --noprofile --norc -n` (Skript über stdin, Umgebung nur `LANG=C.UTF-8` wie die
+   Schritt-Shell des Helfers, ohne extglob wie sie, 5 s). Scheitert das, läuft derselbe Text noch
+   einmal mit `-O extglob -n`: geht er nur so durch, heißt der Schritt „nicht geprüft:
+   extglob-abhängig“ (kein Stopp, kein „ok“). Grund: bash liest beim echten Lauf zeilenweise, ein
+   `shopt -s extglob` des Plans auf eigener Zeile wirkt also vor `ls !(x)`; ob das `shopt` wirklich
+   vorher wirkt (nicht in derselben Zeile, nicht im `if`-Block oder in einer Funktion), sieht
+   `-n` nicht, und ohne `shopt` ist es ein echter Syntaxfehler. Scheitert auch der zweite Lauf,
+   ist es ein FEHLER mit der Meldung des Laufs ohne extglob (Karten t_913be6c4, t_acca7726 B1).
+   Dazu das Python darin per `ast.parse` (`python3 -I -S`, Code als
    JSON über stdin, ein Aufruf je Manifest): das Argument von `python3 -c` (auch `-I`/`-B`/`-IBc…`,
    `python`, `/usr/bin/python3`, hinter `env`/`timeout`/`nice`/`sudo`/…, in `$(…)`, `` `…` ``,
-   `<(…)` und `bash -c '…'`) sowie Heredoc- und Here-String-Körper, die `python3 -` bzw. `python3`
-   liest. Die Wort-Zerlegung folgt bash (einfache Anführungszeichen, Doppelquotes mit Backslash nur
+   `<(…)`, `bash -c '…'` und einem statischen Heredoc oder Here-String, den `bash`/`sh`/`source
+   /dev/stdin` liest) sowie Heredoc- und Here-String-Körper, die `python3 -` bzw. `python3` liest.
+   Die Wort-Zerlegung folgt bash (einfache Anführungszeichen, Doppelquotes mit Backslash nur
    vor Dollar, Backtick, Anführungszeichen, Backslash und Zeilenwechsel, `$'…'`, Zeilenfortsetzung, Kommentare, `;` `&&` `||` `|`,
    Zeilenwechsel, Umleitungen, `<<-`). **Nicht geprüft** (mit Schritt ausgewiesen, nie still „ok“):
-   Code aus Variablen oder Ersetzungen (`python3 -c "$CODE"`), Heredoc mit unquotiertem
+   Code aus Variablen oder Ersetzungen (`python3 -c "$CODE"`), ein Befehlsname aus einer Expansion
+   (`PY=python3; $PY -c …`, `"${PYTHON:-python3}" -c …`), ein Wrapper (`timeout`/`sudo`/`env`/…)
+   ohne `python`- oder Shell-Wort, nach dem irgendein Wort aus einer Expansion steht
+   (`timeout 5 $PY -I -c …`, `sudo -u root "$PY" - <<'EOF'`; auch `sudo -u "$U" ls` heißt deshalb
+   „teilweise geprüft“, nie Stopp), `bash -c "$CMD"` und `eval "$C"` mit zur Laufzeit gebautem
+   Text, `bash`/`sh`/`dash` und `source`/`.` ohne statischen `-c`-Text, die Laufzeittext aus einer
+   Pipe (`echo "$C" | bash`), einem Here-String oder Heredoc mit Expansion (`bash -s <<< "$C"`) oder
+   aus `<(…)` lesen (`source <(…)`, `bash < <(…)`; Karte t_acca7726 B2), Heredoc mit unquotiertem
    Begrenzer und `$`/`` ` ``/`\` im Körper, Python aus einer Pipe oder Datei, `python3 -c` als
    Argument eines anderen Befehls (`find -exec`, `docker exec`, `ssh`), nicht zerlegbarer Text,
-   fehlendes `python3` am Host der API (dann läuft nur `bash -n`). Ein Fehler (Schritt, Zeile,
-   Meldung) beendet den Job sofort als `blocked_prerequisite` mit Grund
+   fehlendes `python3` am Host der API (dann läuft nur `bash -n`), ein Text, der nur mit
+   `-O extglob` durchgeht (s. o.). **Bekannte Grenze, still „ok“:** Funktionen und Aliase, die
+   `python3` umbenennen (`py() { python3 "$@"; }; py -c 'x = = 1'`, `alias py=python3`), und ein
+   Shell-Skript aus einer Datei (`bash /opt/x.sh`, `source "$F"`), dessen Inhalt der Test nicht
+   liest; dafür bräuchte es Namensauflösung über Zeilen bzw. das Lesen fremder Dateien.
+   Ein Fehler (Schritt, Zeile, Meldung) beendet den Job sofort als `blocked_prerequisite` mit Grund
    `Manifest syntax test failed: S1 (<name>): Python, Zeile 1: python3 -c: <Meldung>`, vor jedem
    Modelllauf; Audit `hermes.host_run.syntax_failed`; zählt nicht zum Circuit Breaker (nichts lief).
    „Kein Netz“ heißt hier: es wird nichts ausgeführt, also auch nichts verbunden; eine eigene
@@ -514,7 +534,8 @@ Parsen und vor `reviewHostRun`, in dieser Reihenfolge:
    Host der API; die API läuft auf demselben Host wie der Lauf (VPS, Lab0, box).
 2. **Plan-Vorschau** (höchstens 8 Zeilen, deterministisch, ohne Sprachmodell): Name/Zweck,
    ändert das System oder nur lesen (`mutates`), Zahl Schritte/Checks/Neustarts (und Paket),
-   Risiko-Klassen, Rückweg, Ergebnis des Syntaxtests samt „nicht geprüft“, Hinweise aus
+   Risiko-Klassen, Rückweg, Ergebnis des Syntaxtests (`ok` nur, wenn nichts ungeprüft blieb, sonst
+   `teilweise geprüft (…); nicht geprüft: <Schritte>`; bei Fehler `FEHLER (…)`), Hinweise aus
    `classifyHostRunFocus` (nur die Arten, z. B. `protected-path ×2`). Kein Skripttext steht darin.
    Ablage `output.planPreview` und `output.syntaxCheck` (bleiben über alle späteren Stände am Job),
    als `Plan-Vorschau: …`-Zeilen in `explanation.evidence` beim Stopp, beim Warten auf die
@@ -528,7 +549,10 @@ Parsen und vor `reviewHostRun`, in dieser Reihenfolge:
    Body `{ "antwort": "passt" | "nachschaerfen" | "so_nicht", "text"?: "…" }` (Text höchstens 500
    Zeichen, nur Ablage):
    - `passt`: der Job läuft weiter zum Türsteher (neu gestartet aus dem gespeicherten Auftrag mit
-     `planReviewPassed`; Syntaxtest erneut, keine zweite Abstimmung). **Keine Freigabe:** kein
+     `planReviewPassed`; Syntaxtest erneut, keine zweite Abstimmung). `planReviewPassed.manifestHash`
+     trägt den Hash, über den abgestimmt wurde; hat das Manifest beim Weiterlaufen einen anderen
+     Hash oder fehlt er, endet der Job `blocked_prerequisite` vor dem Türsteher (Audit
+     `hermes.host_run.plan_review_mismatch`, fail-closed; Karte t_913be6c4). **Keine Freigabe:** kein
      `approval`, kein `operatorApproved`, Envelope, Policy, Risiko- und Backup-Riegel entstehen
      danach genau wie ohne Abstimmung (Test vergleicht Policy und Envelope-Hashes).
    - `nachschaerfen` / `so_nicht`: der Job wird `withdrawn` (`withdrawal.reason`
@@ -539,10 +563,23 @@ Parsen und vor `reviewHostRun`, in dieser Reihenfolge:
      gezählt sind abgelehnte Antworten der letzten 72 h. Nach der zweiten Absage bietet das Cockpit
      keine Abstimmung mehr an: eine weitere Bestellung mit `planReview` endet `blocked_prerequisite`
      („no further vote is offered, the case is the operator's“, Audit
-     `hermes.host_run.plan_review_exhausted`); James bringt den Fall zu Jochen.
+     `hermes.host_run.plan_review_exhausted`).
+   - Weg nach Runde 2 (Karte t_913be6c4, H6): James hat zwei Wege. (a) Er bestellt denselben Vorgang
+     **ohne** `planReview`; dann gilt der bisherige Weg ohne Abstimmung, mit unverändertem Türsteher,
+     Policy, Riegeln und Jochens Klick. (b) Er fragt Jochen, wie es weitergeht. Das Cockpit hat für
+     Jochen **keine eigene Route** zur Abstimmung: die Freigabe-Route entscheidet nur Jobs in
+     `blocked_user_approval`, nicht `blocked_plan_review`. Ein Job, der noch auf die Abstimmung
+     wartet, verfällt nach seiner Frist (nächster Punkt); bis dahin kann James ihn zurückziehen.
+   - Ehrliche Grenze der Rundengrenze (H7): sie zählt je `breakerKey`, also je `operation`. Wer
+     dieselbe Änderung unter einer anderen `operation` bestellt, bekommt wieder zwei Runden. Das ist
+     **kein Sicherheitsriegel** und muss keiner sein: die Abstimmung ist keine Freigabe, und ohne sie
+     (oder nach „passt“) läuft der alte Pfad mit unverändertem Türsteher. Die Grenze soll nur
+     endloses Nachschärfen derselben Karte sichtbar beenden.
    - Frist: ohne Antwort bis `expiresAt` verfällt der Job (`withdrawn`, `planReview.expired`,
      Grund „plan review expired without an answer“, Audit `hermes.host_run.plan_review_expired`) —
-     im 30-s-Takt des Schedulers oder spätestens bei einer verspäteten Antwort (409). Nichts läuft.
+     im 30-s-Takt des Schedulers (nur mit `COCKPIT_PLAN_REVIEW=on`; aus fragt der Takt nicht nach
+     wartenden Jobs, H8) oder spätestens bei einer verspäteten Antwort (409, auch wenn der Schalter
+     inzwischen aus ist). Nichts läuft.
    - Wer: nur das Automation-Konto, das den Job bestellt hat (Scope
      `POST /api/hermes/jobs/:jobId/plan-review`); ein fremdes Konto 403 (Audit
      `hermes.host_run.plan_review_refused`), jede Sitzung inklusive Admin 403 (Jochen entscheidet
@@ -1131,13 +1168,19 @@ hebt. Der Normalfall ist Durchlaufen. Das gilt für beide Prüfungen: den Türst
   `bash -n` allein lässt es durch; gutes Manifest; bash-Fehler mit Zeile; Heredoc und Check;
   bash-treue Zerlegung (Quotes, `$'…'`, Fortsetzung, Kommentare, Operatoren, `$(…)`, `bash -c`);
   „nicht geprüft“ statt ok (Variable, Pipe, Datei, Heredoc mit Ersetzung, `find -exec`, nicht
-  zerlegbar, kein `python3`); Plan-Vorschau ≤ 8 Zeilen ohne Skripttext.
+  zerlegbar, kein `python3`, Befehlsname aus Expansion, `bash -c`/`eval` mit Laufzeit-Text,
+  Wrapper mit Expansion, Shell oder `source` aus Pipe, Here-String/Heredoc mit Expansion oder
+  `<(…)`) und dann Kopf „teilweise geprüft“; `bash -n` erst ohne, dann mit `-O extglob`, beide nur
+  mit `LANG=C.UTF-8` (`shopt -s extglob` auf eigener Zeile + `ls !(x)` stoppt nicht; `!(a)` ohne
+  `shopt`, `shopt` in derselben Zeile, im `if`, in einer Funktion und `case @(a|b))` sind nie „ok“;
+  ein Fehler trägt die Meldung des Laufs ohne extglob); Plan-Vorschau ≤ 8 Zeilen ohne Skripttext.
 - `apps/api/test/host-run-flow.test.ts`, Block „syntax test, plan preview and plan review“: Schalter
   aus (Türsteher wie bisher, kein neues Feld, `planReview` 400), Schalter an (803d78f3 stoppt vor
   jedem Modell, außerhalb des Breakers), Abstimmung (`passt` ohne Freigabe, Policy und Envelope wie
   ohne Abstimmung; Doppelantwort; `so_nicht`/`nachschaerfen` ziehen zurück, Runde 3 wird nicht
-  angeboten; fremdes Konto, Admin, falscher Status; Fristablauf per Antwort und per Takt; ohne
-  `operation`, Planer-Plan).
+  angeboten; fremdes Konto, Admin, falscher Status; Fristablauf per Antwort und per Takt, Takt bei
+  Schalter aus untätig; `passt` mit abweichendem oder fehlendem `manifestHash` stoppt vor dem
+  Türsteher; ohne `operation`, Planer-Plan).
 - `apps/api/test/host-run.test.ts`: Manifest, Fokus (der `/etc/apt`-Fall stoppt nicht mehr),
   Prompt, Belegprüfung, Entscheidung, Ergebnis; Code aus geprüften Repos (Pfade, Helfer-Antwort,
   Nachweis aus der Job-Datenbank, Stand-Gründe, Budget, Belege auf `F<n>:L<zeile>`).
