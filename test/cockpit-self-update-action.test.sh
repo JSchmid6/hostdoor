@@ -1174,6 +1174,74 @@ rm -f "$FIX/health-seq"
 check "S19c older API rc=0" "$([ "$rc" -eq 0 ] && echo 0 || echo 1)" "rc=$rc"
 expect_json "S19c wait outcome unknown" "$FIX/state/last-result.json" "activation.jobs_wait.outcome" "unknown"
 
+# --------------------------------------------------------------------------
+# S20: context of new import edges (card t_51bf42a2). An added import/require/
+# source line of changed code under deploy/, apps/*/src or packages/*/src that
+# reaches an UNCHANGED file brings that file whole, at the target commit, with
+# the deploy-script lines that install it; contextSha256 binds the texts. Not:
+# an import line that did not change, a target the update changes itself, a
+# test or a document. A new helper module is a host-door file by pattern.
+# --------------------------------------------------------------------------
+echo "--- S20: context of new import edges"
+unset COCKPIT_SELF_UPDATE_SNAPSHOT
+mkdir -p "$WORK/deploy/vps" "$WORK/apps/api/src" "$WORK/apps/api/test" "$WORK/doc"
+printf 'export const rule = "unchanged";\n' > "$WORK/deploy/helpers/cockpit-regel.mjs"
+printf 'export const other = 1;\n' > "$WORK/apps/api/src/other.ts"
+printf 'export const old = 1;\n' > "$WORK/apps/api/src/old.ts"
+python3 -c "print('\n'.join('export const v%06d = 0;' % i for i in range(12000)))" > "$WORK/apps/api/src/gross.ts"
+printf 'import { old } from "./old.js";\nexport const user = old;\n' > "$WORK/apps/api/src/user.ts"
+printf '#!/bin/bash\n# fixture installer\nfor source in deploy/helpers/*.mjs; do :; done\ninstall -m 755 deploy/helpers/cockpit-tuer /usr/local/lib/cockpit-tuer.mjs\n' > "$WORK/deploy/vps/vps-cockpit-deploy.sh"
+printf 'unchanged loader\n' > "$WORK/deploy/vps/lade.sh"
+git -C "$WORK" add -A && git -C "$WORK" commit -qm "C11 context base" && git -C "$WORK" push -q origin main
+C11="$(git -C "$WORK" rev-parse main)"
+printf 'import { rule } from "./cockpit-regel.mjs";\nimport { neu } from "./cockpit-neues.mjs";\nexport const tuer = rule + neu;\n' > "$WORK/deploy/helpers/cockpit-tuer"
+printf 'export const neu = "new module";\n' > "$WORK/deploy/helpers/cockpit-neues.mjs"
+# A module named like the door's target (finding B1, card t_c3cec8d8): its install lines show the collision.
+printf 'export const schatten = 1;\n' > "$WORK/deploy/helpers/cockpit-tuer.mjs"
+printf 'import { other } from "./other.js";\nimport { gross } from "./gross.js";\nexport const n = other;\n' > "$WORK/apps/api/src/new.ts"
+printf 'export const more = 2;\n' >> "$WORK/apps/api/src/user.ts"
+printf 'import { old } from "../src/old.js";\n' > "$WORK/apps/api/test/x.test.ts"
+printf 'import x from "../apps/api/src/old.js"\n' > "$WORK/doc/x.md"
+printf '#!/bin/bash\nsource "$HERE/lade.sh"\n' > "$WORK/deploy/vps/start.sh"
+git -C "$WORK" add -A && git -C "$WORK" commit -qm "C12 new import edges" && git -C "$WORK" push -q origin main
+C12="$(git -C "$WORK" rev-parse main)"
+python3 - "$FIX/state/state.json" "$C11" <<'PY'
+import json, sys
+path, sha = sys.argv[1:3]
+state = json.load(open(path))
+state["deployed_commit"] = sha
+json.dump(state, open(path, "w"))
+PY
+state_before="$(file_sum "$FIX/state/state.json")"
+"$HELPER" diff "$C12" > "$FIX/s20.out" 2> "$FIX/s20.err"; rc=$?
+check "S20 diff rc=0" "$([ "$rc" -eq 0 ] && echo 0 || echo 1)" "rc=$rc $(head -c 300 "$FIX/s20.err")"
+expect_json "S20 base=C11" "$FIX/s20.out" "base" "$C11"
+ctx() { printf "{c['path']: c for c in d['context']}"; }
+expect_true "S20 exactly the unchanged files new lines reach" "$FIX/s20.out" \
+  "sorted($(ctx)) == ['apps/api/src/gross.ts', 'apps/api/src/other.ts', 'deploy/helpers/cockpit-regel.mjs', 'deploy/vps/lade.sh']"
+expect_true "S20 importers named" "$FIX/s20.out" \
+  "$(ctx)['deploy/helpers/cockpit-regel.mjs']['importedBy'] == ['deploy/helpers/cockpit-tuer'] and $(ctx)['apps/api/src/other.ts']['importedBy'] == ['apps/api/src/new.ts'] and $(ctx)['deploy/vps/lade.sh']['importedBy'] == ['deploy/vps/start.sh']"
+expect_true "S20 the whole file at the target commit (git show)" "$FIX/s20.out" \
+  "$(ctx)['deploy/helpers/cockpit-regel.mjs']['text'] == 'export const rule = \"unchanged\";\n' and $(ctx)['apps/api/src/other.ts']['text'] == 'export const other = 1;\n'"
+expect_true "S20 install lines from the deploy scripts at the target (name or module pattern)" "$FIX/s20.out" \
+  "$(ctx)['deploy/helpers/cockpit-regel.mjs']['installedBy'] == ['deploy/vps/vps-cockpit-deploy.sh:3: for source in deploy/helpers/*.mjs; do :; done'] and $(ctx)['apps/api/src/other.ts']['installedBy'] == []"
+expect_true "S20 never cut: a file beyond the bound has no text, but is named" "$FIX/s20.out" \
+  "$(ctx)['apps/api/src/gross.ts']['text'] is None and $(ctx)['apps/api/src/gross.ts']['bytes'] > 200000 and d['contextBytes'] == sum(len(c['text'].encode()) for c in d['context'] if c['text'] is not None)"
+expect_true "S20 not: unchanged import line, changed target, test, document" "$FIX/s20.out" \
+  "'apps/api/src/old.ts' not in $(ctx) and 'deploy/helpers/cockpit-neues.mjs' not in $(ctx)"
+expect_true "S20 contextSha256 over path NUL text NUL" "$FIX/s20.out" \
+  "d['contextSha256'] == __import__('hashlib').sha256(b''.join(c['path'].encode() + b'\\0' + (c['text'] or '').encode() + b'\\0' for c in d['context'])).hexdigest()"
+expect_true "S20 a new helper module is a host-door file (pattern)" "$FIX/s20.out" \
+  "'deploy/helpers/cockpit-neues.mjs' in $(area host-door)[0]['files'] and 'deploy/helpers/cockpit-tuer' not in $(area host-door)[0]['files']"
+files() { printf "{f['path']: f for f in d['files']}"; }
+expect_true "S20 a changed helper names its install lines (H3, t_c3cec8d8)" "$FIX/s20.out" \
+  "$(files)['deploy/helpers/cockpit-tuer']['installedBy'] == ['deploy/vps/vps-cockpit-deploy.sh:4: install -m 755 deploy/helpers/cockpit-tuer /usr/local/lib/cockpit-tuer.mjs'] and $(files)['deploy/helpers/cockpit-neues.mjs']['installedBy'] == ['deploy/vps/vps-cockpit-deploy.sh:3: for source in deploy/helpers/*.mjs; do :; done']"
+expect_true "S20 a module on a fixed target shows the fixed line beside the pattern (B1)" "$FIX/s20.out" \
+  "$(files)['deploy/helpers/cockpit-tuer.mjs']['installedBy'] == ['deploy/vps/vps-cockpit-deploy.sh:3: for source in deploy/helpers/*.mjs; do :; done', 'deploy/vps/vps-cockpit-deploy.sh:4: install -m 755 deploy/helpers/cockpit-tuer /usr/local/lib/cockpit-tuer.mjs']"
+expect_true "S20 only helpers carry install lines" "$FIX/s20.out" \
+  "'installedBy' not in $(files)['apps/api/src/new.ts'] and 'installedBy' not in $(files)['deploy/vps/start.sh']"
+check "S20 diff is read-only (state unchanged)" "$([ "$state_before" = "$(file_sum "$FIX/state/state.json")" ] && echo 0 || echo 1)" ""
+
 echo
 echo "Gerüst: $FIX (wird beim Beenden entfernt)"
 if [ "$FAIL" -eq 0 ]; then

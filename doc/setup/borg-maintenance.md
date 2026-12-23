@@ -563,7 +563,7 @@ eines Auftrags. Read-only, mit Quelle und Zeitstempel je Wert:
 | Route | Wirkung |
 | --- | --- |
 | `GET /api/borg/status` | liefert den letzten gemessenen Stand; ist er älter als 10 Minuten, stösst die Route im Hintergrund eine neue Messung an und antwortet trotzdem sofort |
-| `POST /api/borg/status/refresh` | misst jetzt und wartet bis zu 25 s auf das Ergebnis — höchstens eine Messung je 60 s seit dem letzten Messbeginn (auch eine gescheiterte zählt); innerhalb davon kommt sofort der letzte Stand zurück. Jede gestartete Messung schreibt genau eine Zeile ins API-Log (`borg-status: Messung gestartet (refresh\|ttl) <Zeit>`), ohne Pfade oder Adressen |
+| `POST /api/borg/status/refresh` | misst jetzt und wartet bis zu 25 s auf das Ergebnis (nur die Anzeige; der Backup-Riegel im Job wartet die Messung ganz ab, `doc/setup/host-run.md`) — höchstens eine Messung je 60 s seit dem letzten Messbeginn (auch eine gescheiterte zählt); innerhalb davon kommt sofort der letzte Stand zurück. Jede gestartete Messung schreibt genau eine Zeile ins API-Log (`borg-status: Messung gestartet (refresh\|ttl) <Zeit>`), ohne Pfade oder Adressen |
 
 Beide Routen verlangen eine Anmeldung (Operator-Sitzung oder ein Bearer-Token
 mit genau diesem Scope). `borg.status` ist lesend — es gibt dafür **keine**

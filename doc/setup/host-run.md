@@ -752,8 +752,17 @@ Jochen ausdrücklich wollte. Jetzt gilt (**Backup-Riegel**):
   Prüfung, falls API und Helfer verschieden messen (das Backup altert zwischen Planen und Start).
 - Der Block entsteht vor der Ausführung und zählt darum **nicht** zum Circuit Breaker (der zählt
   nur `hermes.change.failed`).
-- Gemessen wird mit `borgStatus.measure({ force: true })`: höchstens eine Messung je Minute, sonst
-  der letzte Stand. Ein älterer Stand kann das Alter nur überschätzen, nie unterschätzen.
+- Gemessen wird mit `borgStatus.measure({ force: true, settle: true })`: höchstens eine Messung je
+  Minute, sonst der letzte Stand. Ein älterer Stand kann das Alter nur überschätzen, nie
+  unterschätzen. `settle` heißt: die Entscheidung wartet die erzwungene Messung **ganz** ab (begrenzt
+  durch den Executor-Timeout von 4 min, ein Fehler wird zum Befund) und liest nie den Stand VOR ihr.
+  Die 25 s Obergrenze (`waitMs`) gilt nur für die Anzeige (`POST /api/borg/status/refresh`).
+  Vorfall 20.12.2026 (Job df4d41bb): Ist Lab0 aus, braucht die status-Unit wegen der SSH-Proben rund
+  30 s (08:39:53–08:40:25 Z, Exit 0). Die Entscheidung wartete nur 25 s (Bewertung 08:40:18 Z) und
+  nahm den Stand der Messung davor — rc 2 um 07:49–07:50 Z, vor dem Backup, letzter Lauf war der
+  Fehlschlag der Nacht, „Messung mit Befund“ — als „nicht lesbar“, obwohl das Box-Archiv seit 16 min fertig war (Journal des Hosts zählt in CET:
+  Backup 08:50:45–09:23:44 CET = 07:50–08:23 Z). Gelockert wurde nichts: Ohne junges, gelesenes
+  Archiv eines Ziels bleibt der Lauf gesperrt.
 - Rollen `lab0` und `box` und lesende Läufe (`mutates: false`) fragen kein Backup ab.
 - Löschen, prunen, compacten von Backups bleibt wie bisher bei Jochen (Abschnitt 2a).
 
@@ -798,7 +807,10 @@ Ausrollen des Backup-Riegels (16.12.2026): Der Helfer importiert seit diesem Sta
 (Helfer unverändert), der zweite den Helfer. Reihenfolge je Instanz: self.update auf den ersten
 Commit, dann self.update auf den Merge. Ein self.update direkt auf den Merge installiert den neuen
 Helfer ohne Modul (`ERR_MODULE_NOT_FOUND`, kein Lauf startet), bis ein weiterer self.update das
-neue Skript laufen lässt.
+neue Skript laufen lässt. Seit Karte t_51bf42a2 installieren beide Deploy-Skripte die Module der
+Helfer per Muster (jedes nicht ausführbare `deploy/helpers/*.mjs`, 644): Ist ein Stand mit diesem
+Muster installiert, kommt ein neues Modul im selben self.update wie sein Importeur mit, und der
+Prüfer sieht beide zusammen (`doc/setup/self-update.md`, „Deploy-script integration“).
 
 **lab0**: Lab0 ist das borg-**Ziel**, kein borg-Client, und hat keinen Hoster — borg-Frische und
 Maschinen-Snapshot passen dort nicht (Lauf 98a12e31 vom 16.10.2026 scheiterte genau daran:

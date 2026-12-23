@@ -698,6 +698,21 @@ if [ -n "$(git -C "$COCKPIT_DIR" status --porcelain)" ]; then
 fi
 git -C "$COCKPIT_DIR" fetch --quiet origin
 git -C "$COCKPIT_DIR" -c advice.detachedHead=false checkout --quiet --detach "$REPO_COMMIT"
+# Module der Helfer (Schritt 8, per Muster) dürfen kein Ziel überschreiben, das
+# dieses Skript fest belegt (Befund B1, Karte t_c3cec8d8): ein Modul
+# deploy/helpers/cockpit-host-run.mjs ersetzte sonst den Root-Helfer der Tür, den
+# sudo über node startet, mit Bytes, die keine Änderung von
+# deploy/helpers/cockpit-host-run sind. Geprüft vor jeder Installation; die Liste
+# hält deploy-helper-imports.test.ts gegen die install-Zeilen von Schritt 8 aktuell.
+LIB_FIXED_TARGETS=(cockpit-capability-action.mjs cockpit-self-update-run cockpit-self-update-snapshot
+  homeserver-cockpit-deploy.sh cockpit-host-run.mjs cockpit-host-snapshot cockpit-borg-retention.mjs)
+for f in "$COCKPIT_DIR"/deploy/helpers/*.mjs; do
+  [ -f "$f" ] && [ ! -x "$f" ] || continue
+  for name in "${LIB_FIXED_TARGETS[@]}"; do
+    [ "$(basename "$f")" != "$name" ] \
+      || die "Modul deploy/helpers/$name würde /usr/local/lib/wireguard-ops-cockpit/$name überschreiben, das dieses Skript fest installiert — nichts installiert."
+  done
+done
 export PATH="$NODE_DIR/bin:$PATH"
 (cd "$COCKPIT_DIR" && npm ci --no-audit --no-fund) \
   || die "npm ci fehlgeschlagen (bei better-sqlite3-Kompilierfehlern: build-essential nachinstallieren)."
@@ -865,17 +880,16 @@ done
   || die "deploy/helpers/cockpit-host-run fehlt im Checkout ($REPO_COMMIT) — Skript mit REPO_COMMIT=<merge-sha> erneut ausführen."
 install -m 755 -o root -g root "$COCKPIT_DIR/deploy/helpers/cockpit-host-run" \
   /usr/local/lib/wireguard-ops-cockpit/cockpit-host-run.mjs
-# Die festen Grenzen des Aufräum-Dienstes (cockpit-borg-retention.mjs importiert sie).
-install -m 644 -o root -g root "$COCKPIT_DIR/deploy/helpers/cockpit-borg-retention-rules.mjs" \
-  /usr/local/lib/wireguard-ops-cockpit/cockpit-borg-retention-rules.mjs
-# Zustandsschritte nie mittendrin abbrechen: die eine Erkennung, die der Helfer
-# importiert (fehlte bis 16.10.2026 → ERR_MODULE_NOT_FOUND im Root-Helfer).
-install -m 644 -o root -g root "$COCKPIT_DIR/deploy/helpers/cockpit-state-steps.mjs" \
-  /usr/local/lib/wireguard-ops-cockpit/cockpit-state-steps.mjs
-# Rückweg-Regel (Backup ≤ 30 h, die zwei festen Ausnahmen), die der Helfer importiert;
-# auf Lab0/box ohne borg-Prüfung, aber ohne sie lädt der Helfer nicht.
-install -m 644 -o root -g root "$COCKPIT_DIR/deploy/helpers/cockpit-return-path.mjs" \
-  /usr/local/lib/wireguard-ops-cockpit/cockpit-return-path.mjs
+# Die Module der Helfer (Zustandsschritte, Rückweg-Regel, feste Grenzen des
+# Aufräum-Dienstes, …): jedes nicht ausführbare deploy/helpers/*.mjs, per Muster
+# statt Liste. Der alte Stand führt dieses Skript für den neuen aus; eine feste Liste
+# ließ ein neues Modul (PR #140) erst im zweiten Selbst-Update ankommen (Karte
+# t_51bf42a2; fehlte eines, wie am 16.10.2026 → ERR_MODULE_NOT_FOUND im Root-Helfer).
+# Rückweg: der Snapshot des Selbst-Updates sichert /usr/local/lib/wireguard-ops-cockpit ganz.
+for f in "$COCKPIT_DIR"/deploy/helpers/*.mjs; do
+  [ -f "$f" ] && [ ! -x "$f" ] || continue
+  install -m 644 -o root -g root "$f" "/usr/local/lib/wireguard-ops-cockpit/$(basename "$f")"
+done
 install -m 644 "$COCKPIT_DIR/deploy/systemd/wireguard-ops-cockpit-host-run-resume.service" \
   /etc/systemd/system/wireguard-ops-cockpit-host-run-resume.service
 # Netz der Tür auf Lab0 (doc/setup/host-run.md, „Netz je Instanzrolle“, 16.10.2026):
@@ -1234,7 +1248,8 @@ Rückbau (nur bei Bedarf, als root):
   #         /usr/local/lib/wireguard-ops-cockpit/cockpit-host-snapshot /etc/wireguard-ops-cockpit/instance-role.env \
   #         /etc/systemd/system/wireguard-ops-cockpit-host-run-resume.service
   #   rm -rf /var/lib/wireguard-ops-cockpit-host-snapshots   # Host-Snapshots der Tür (Rückweg, nur nach Prüfung)
-  #   (cockpit-borg-retention-rules.mjs nimmt der Aufräum-Block unten mit.)
+  #   (die übrigen Module der Helfer, jedes nicht ausführbare deploy/helpers/*.mjs, ebenso;
+  #   cockpit-borg-retention-rules.mjs nimmt der Aufräum-Block unten mit.)
   # Aufräum-Dienst (nur mit Jochens Freigabe abschalten — doc/setup/borg-retention.md):
   #   systemctl disable --now cockpit-borg-retention.timer
   #   rm -f /usr/local/sbin/cockpit-borg-retention /usr/local/lib/wireguard-ops-cockpit/cockpit-borg-retention*.mjs \

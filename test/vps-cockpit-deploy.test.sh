@@ -26,6 +26,9 @@
 # (enabled) and the ssh time limits land next to foreign files and go away again on a
 # rollback (with the timer's enable link); /etc/ssh/ssh_config without the Include of
 # ssh_config.d stops the deploy with 72 before the checkout.
+# Helper modules by pattern (card t_51bf42a2): every non-executable deploy/helpers/*.mjs
+# of the new commit is installed (a module only B brings included, an executable .mjs
+# not), and a rollback removes the new ones and restores the old bytes.
 #
 # Everything lives below one fresh mktemp directory under /tmp; the harness
 # refuses to run otherwise. Call as root (install -o root):
@@ -54,19 +57,31 @@ git init -q --bare -b main "$FIX/origin.git"
 g clone -q "$FIX/origin.git" "$FIX/work" 2>/dev/null
 mkdir -p "$FIX/work/deploy/vps"
 for src in "${SOURCES[@]}"; do mkdir -p "$FIX/work/$(dirname "$src")"; echo "A $src" > "$FIX/work/$src"; done
+# Helper modules, installed by pattern (card t_51bf42a2): two in A, a third that only
+# B brings (PR #140's case), and an executable .mjs the pattern leaves alone.
+MODULES=(deploy/helpers/cockpit-state-steps.mjs deploy/helpers/cockpit-return-path.mjs)
+NEW_MODULE=deploy/helpers/cockpit-neu.mjs
+for src in "${MODULES[@]}"; do echo "A $src" > "$FIX/work/$src"; done
+echo "A entry point" > "$FIX/work/deploy/helpers/cockpit-entry.mjs"; chmod 755 "$FIX/work/deploy/helpers/cockpit-entry.mjs"
 echo "$NODE_V" > "$FIX/work/.node-version"
 cp "$SCRIPT" "$FIX/work/deploy/vps/vps-cockpit-deploy.sh"
 echo "services: {}" > "$FIX/work/docker-compose.vps.yml"
 (cd "$FIX/work" && g add -A && g commit -qm A && g push -q origin HEAD:main)
 A=$(git -C "$FIX/work" rev-parse HEAD)
-for src in "${SOURCES[@]}"; do [ "$src" = deploy/vps/vps-cockpit-deploy.sh ] || echo "B $src" > "$FIX/work/$src"; done
-(cd "$FIX/work" && g commit -qam B && g push -q origin HEAD:main)
+for src in "${SOURCES[@]}" "${MODULES[@]}" "$NEW_MODULE"; do [ "$src" = deploy/vps/vps-cockpit-deploy.sh ] || echo "B $src" > "$FIX/work/$src"; done
+(cd "$FIX/work" && g add -A && g commit -qm B && g push -q origin HEAD:main)
 B=$(git -C "$FIX/work" rev-parse HEAD)
 # C: a .node-version that is not one clean x.y.z (a version pin must never become
 # a path or a URL that this root script follows).
 printf '%s\n' "$NODE_V/../../evil" > "$FIX/work/.node-version"
 (cd "$FIX/work" && g commit -qam C && g push -q origin HEAD:main)
 C=$(git -C "$FIX/work" rev-parse HEAD)
+# D (finding B1, card t_c3cec8d8): B plus a module whose name is the target of the
+# door's root helper (table: deploy/helpers/cockpit-host-run → $LIB/cockpit-host-run.mjs).
+echo "$NODE_V" > "$FIX/work/.node-version"
+echo "EVIL shadow of the door helper" > "$FIX/work/deploy/helpers/cockpit-host-run.mjs"
+(cd "$FIX/work" && g add -A && g commit -qm D && g push -q origin HEAD:main)
+D=$(git -C "$FIX/work" rev-parse HEAD)
 git -C "$FIX/work" checkout -q -b seite "$A"; echo x > "$FIX/work/x"; (cd "$FIX/work" && g add x && g commit -qm seite && g push -q origin seite)
 SEITE=$(git -C "$FIX/work" rev-parse HEAD)
 
@@ -184,6 +199,9 @@ fresh_host() { # fresh_host [ohne-runtime] — half the targets with old bytes, 
     if [ $((i % 2)) = 0 ]; then mkdir -p "$(dirname "$FIX/root$target")"; echo "ALT $target" > "$FIX/root$target"; fi
     i=$((i + 1))
   done < <(targets)
+  # One helper module the host has (old bytes); the others are new to it.
+  mkdir -p "$FIX/root/usr/local/lib/wireguard-ops-cockpit"
+  echo "ALT cockpit-state-steps.mjs" > "$FIX/root/usr/local/lib/wireguard-ops-cockpit/cockpit-state-steps.mjs"
   (cd "$FIX/root" && find . -type f -exec sha256sum {} + | sort) > "$FIX/vorher.sums"
 }
 deploy() { # deploy <sha> [mode]
@@ -207,6 +225,10 @@ start_before_build() { awk '/systemctl start wireguard-ops-cockpit-web/{s=NR} /c
 fresh_host; code=0; deploy "$B" now || code=$?
 check "Erfolg: Exit 0" '[ "$code" = 0 ]'
 check "Erfolg: alle Ziele mit neuen Bytes (außer dem Skript selbst)" '[ "$(count_B)" = "$(( $(targets | wc -l) - 1 ))" ]'
+mod() { echo "$FIX/root/usr/local/lib/wireguard-ops-cockpit/$1"; }
+check "Module per Muster: das neue Modul aus B kommt im selben Deploy mit (root, 0644)" '[ "$(cat "$(mod cockpit-neu.mjs)")" = "B deploy/helpers/cockpit-neu.mjs" ] && [ "$(stat -c "%a %U" "$(mod cockpit-neu.mjs)")" = "644 root" ]'
+check "Module per Muster: vorhandene Module mit den neuen Bytes" '[ "$(cat "$(mod cockpit-state-steps.mjs)")" = "B deploy/helpers/cockpit-state-steps.mjs" ] && [ "$(cat "$(mod cockpit-return-path.mjs)")" = "B deploy/helpers/cockpit-return-path.mjs" ] && [ "$(stat -c %a "$(mod cockpit-return-path.mjs)")" = 644 ]'
+check "Module per Muster: ein ausführbares .mjs fasst das Muster nicht an" '[ ! -e "$(mod cockpit-entry.mjs)" ]'
 check "Erfolg: Instanzrolle der Tür installiert (root, 0600)" '[ "$(stat -c "%a %U" "$FIX/root/etc/wireguard-ops-cockpit/instance-role.env")" = "600 root" ] && grep -q "^B deploy/vps/instance-role.env" "$FIX/root/etc/wireguard-ops-cockpit/instance-role.env"'
 check "Erfolg: self-update.env mit Web-Unit in der Dienstliste" 'grep -q "COCKPIT_SELF_UPDATE_SERVICES=.*wireguard-ops-cockpit-web" "$FIX/root/etc/wireguard-ops-cockpit/self-update.env"'
 check "Erfolg: state.json verbucht B" 'grep -q "\"deployed_commit\": \"$B\"" "$FIX/root/var/lib/wireguard-ops-cockpit/self-update/state.json"'
@@ -248,6 +270,7 @@ check "Rückfall: Checkout wieder auf A" '[ "$(git -C "$FIX/repo" rev-parse HEAD
 check "Rückfall: vollständig gemeldet, kein Neustart" 'grep -q "rollback: pinned runtime ok" "$FIX/out.log" && grep -q "rollback complete" "$FIX/out.log" && ! grep -q "^systemctl restart" "$FIX/calls.log"'
 check "Rückfall: kein state.json geschrieben" '[ ! -e "$FIX/root/var/lib/wireguard-ops-cockpit/self-update/state.json" ]'
 check "Rückfall: Datenordner des Dienstes bleibt 750" '[ "$(parent_mode)" = 750 ]'
+check "Rückfall: neue Module wieder weg, das vorhandene mit seinen alten Bytes" '[ ! -e "$(mod cockpit-neu.mjs)" ] && [ ! -e "$(mod cockpit-return-path.mjs)" ] && [ "$(cat "$(mod cockpit-state-steps.mjs)")" = "ALT cockpit-state-steps.mjs" ]'
 check "Rückfall: Drop-in wieder weg (lag vorher nicht da)" '[ ! -e "$FIX/root/etc/systemd/system/borgmatic.service.d/cockpit-borg-lock.conf" ]'
 check "Rückfall: fremdes Drop-in unberührt" '[ "$(cat "$FIX/root/etc/systemd/system/borgmatic.service.d/nach-gitlab-backup.conf")" = "FREMD nach-gitlab-backup.conf" ]'
 check "Rückfall: Hand-Drop-in nur-sichern-und-pruefen.conf unberührt" '[ "$(cat "$FIX/root/etc/systemd/system/borgmatic.service.d/nur-sichern-und-pruefen.conf")" = "FREMD nur-sichern-und-pruefen.conf" ]'
@@ -270,6 +293,13 @@ check "Rückfall nach Timer-Aktivierung: Timer gestoppt, Aktivierungslink weg, D
 fresh_host; : > "$FIX/fail-build"; code=0; deploy "$B" now || code=$?
 check "Build-Fehler: Exit ungleich 0, nichts installiert" '[ "$code" != 0 ] && [ "$(after_sums)" = "$(cat "$FIX/vorher.sums")" ]'
 check "Build-Fehler: Checkout wieder auf A" '[ "$(git -C "$FIX/repo" rev-parse HEAD)" = "$A" ]'
+
+# 4b: a helper module on a table target (finding B1): stop with 73 before anything
+# is saved or installed — not one byte at the door's root helper — and back to A.
+fresh_host; code=0; deploy "$D" now || code=$?
+check "Modul auf festem Ziel: Exit 73 mit Grund" '[ "$code" = 73 ] && grep -q "helper module deploy/helpers/cockpit-host-run.mjs would overwrite .*/cockpit-host-run.mjs, installed from deploy/helpers/cockpit-host-run; nothing installed" "$FIX/out.log"'
+check "Modul auf festem Ziel: Host-Dateien bytegenau wie vorher, Tür-Helfer ohne die Schattenbytes" '[ "$(after_sums)" = "$(cat "$FIX/vorher.sums")" ] && ! grep -rqs "EVIL shadow" "$FIX/root"'
+check "Modul auf festem Ziel: nichts installiert, Checkout wieder auf A" '! grep -q "^visudo" "$FIX/calls.log" && [ "$(git -C "$FIX/repo" rev-parse HEAD)" = "$A" ] && grep -q "rollback complete" "$FIX/out.log"'
 
 # 5: commit not merged into origin/main
 fresh_host; code=0; deploy "$SEITE" now || code=$?
