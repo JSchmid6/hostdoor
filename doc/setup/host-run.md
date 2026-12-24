@@ -608,7 +608,23 @@ teilen sich den Rest; jeder Schnitt ist markiert. Bis 22.10.2026 war es nur das 
 apt-Schritt schob die frühen Schritte aus dem Ergebnis (Job a45f57b1). Die API nennt den Pfad
 in den NOTES des Ergebnisses (`full log on the host: …`), aber nur, wenn er im Laufverzeichnis
 des Helfers liegt. Endet eine Unit ohne Ergebnis (Zeitlimit, Absturz), meldet `status` den Lauf
-als gescheitert.
+als gescheitert, aber erst nach Bestätigung (Vorfall 24.12.2026, Job `d0534eb3`, Karte
+t_ec735bb9). Damals rief der libc6-postinst `systemctl daemon-reexec`. Eine einzige
+`status`-Abfrage in diesem Fenster sah die Unit nicht als aktiv und meldete „failed“, obwohl der
+Lauf weiterlief und mit success endete. Seitdem gilt:
+
+- Das Ergebnis im Laufzustand (`state.json`) zählt immer zuerst.
+- Der Lauf schreibt beim Start seinen Prozess in den Zustand (`payload`: pid, Startzeit aus
+  `/proc/<pid>/stat`, Boot). Solange dieser Prozess lebt, läuft der Lauf, gleich, was systemd
+  gerade sagt.
+- `systemctl is-active` zählt nur mit einer sauberen Antwort `inactive` oder `failed` als Ende.
+  Leere Ausgabe, Bus-Fehler, Zeitlimit oder ein unbekanntes Wort gelten als unklar, und unklar
+  ist nie ein Ende: `status` meldet den Lauf weiter als laufend, die API fragt wieder.
+- Ein Ende gilt erst nach drei Lesungen im Abstand von 3 s. Jede Lesung liest den Zustand neu,
+  prüft den Prozess und fragt systemctl. Schreibt der Lauf dazwischen sein Ergebnis, gilt das
+  Ergebnis.
+- Auch die Startsperre (ein Lauf zur Zeit) wertet eine unklare Antwort als „läuft noch“, damit
+  kein zweiter Root-Lauf neben apt beginnt.
 
 ## 3a. Unterbrechungssichere Schritte: nie mittendrin abbrechen
 

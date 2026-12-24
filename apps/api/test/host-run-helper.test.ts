@@ -51,6 +51,9 @@ function hookEnv(extra: Record<string, string> = {}): NodeJS.ProcessEnv {
     HOST_RUN_STEP_PATH: path.join(dir, "bin"),
     // Kein Wiederholen gescheiterter Prüfschritte, ausser ein Test setzt das Fenster.
     HOST_RUN_CHECK_SETTLE_SECONDS: "0",
+    // Bestätigung eines stillen Unit-Endes ohne Wartezeit zwischen den Lesungen
+    // (die Lesungen selbst zählen weiter), ausser ein Test setzt den Abstand.
+    HOST_RUN_UNIT_END_GAP_MS: "0",
     STUB_DIR: dir,
     ...extra,
   };
@@ -151,13 +154,25 @@ beforeEach(() => {
     "[ -n \"${STUB_SYSTEMD_RUN_FAIL:-}\" ] && { echo 'Failed to start transient service' >&2; exit 1; }",
     "for a in \"$@\"; do case \"$a\" in --unit=*) echo \"${a#--unit=}\" >> \"$STUB_DIR/units.log\";; --property=RuntimeMaxSec=*) echo \"${a#--property=}\" >> \"$STUB_DIR/runtime.log\";; --property=ReadOnlyPaths=*) echo \"${a#--property=}\" >> \"$STUB_DIR/readonly.log\";; esac; done",
     "while [ \"$1\" != -- ]; do shift; done; shift",
+    // Wie die echte Unit: der Lauf geht weiter, systemd-run kehrt sofort zurück.
+    "if [ -n \"${STUB_SYSTEMD_RUN_DETACH:-}\" ]; then COCKPIT_HOST_RUN_IN_UNIT=1 \"$@\" </dev/null >\"$STUB_DIR/payload.out\" 2>&1 & exit 0; fi",
     "COCKPIT_HOST_RUN_IN_UNIT=1 \"$@\"",
   ].join("\n"));
   write(path.join(dir, "systemctl"), [
     "#!/bin/bash",
     "case \"$1\" in",
     // Der Lauf selbst: STUB_UNIT_STATE; Dienste (Aufräumweg): aktiv, ausser down-<unit> liegt da.
-    "  is-active) case \"$2\" in cockpit-host-run-*) echo \"${STUB_UNIT_STATE:-inactive}\";; *) if [ -e \"$STUB_DIR/down-$2\" ]; then echo inactive; exit 3; else echo active; fi;; esac;;",
+    // Attrappe daemon-reexec (Vorfall 24.12.2026, t_ec735bb9): liegt "reexec" da, antwortet
+    // systemd nicht (Bus-Fehler, nichts auf stdout) — oder, mit "reexec-inactive", falsch mit
+    // "inactive". "unit-states": je Abfrage die nächste Zeile (active/inactive/…), dann
+    // STUB_UNIT_STATE. "finish-on-probe": der Lauf schreibt genau bei dieser Abfrage sein Ergebnis.
+    "  is-active) case \"$2\" in cockpit-host-run-*)",
+    "    echo \"$2\" >> \"$STUB_DIR/is-active.log\"",
+    "    if [ -e \"$STUB_DIR/finish-on-probe\" ]; then cp \"$STUB_DIR/finish-on-probe\" \"$STUB_DIR/runs/${2#cockpit-host-run-}/state.json\"; rm -f \"$STUB_DIR/finish-on-probe\"; fi",
+    "    if [ -e \"$STUB_DIR/reexec\" ]; then [ -e \"$STUB_DIR/reexec-inactive\" ] && { echo inactive; exit 3; }; echo 'Failed to connect to bus: Connection refused' >&2; exit 1; fi",
+    "    if [ -s \"$STUB_DIR/unit-states\" ]; then s=$(head -n1 \"$STUB_DIR/unit-states\"); sed -i 1d \"$STUB_DIR/unit-states\"; echo \"$s\"; [ \"$s\" = active ]; exit $?; fi",
+    "    echo \"${STUB_UNIT_STATE:-inactive}\";;",
+    "  *) if [ -e \"$STUB_DIR/down-$2\" ]; then echo inactive; exit 3; else echo active; fi;; esac;;",
     "  start) echo \"systemctl start $2\" >> \"$STUB_DIR/order.log\"; rm -f \"$STUB_DIR/down-$2\";;",
     "  is-enabled) if [ -e \"$STUB_DIR/absent-$2\" ]; then echo not-found; exit 1; else echo enabled; fi;;",
     "  list-unit-files) echo 'php8.3-fpm.service enabled enabled';;",
@@ -1297,6 +1312,105 @@ describe("cockpit-host-run: door", () => {
     const out = run(["start"], request(manifest()), { STUB_SYSTEMD_RUN_FAIL: "1" });
     expect(out.code).toBe(70);
     expect(status().state.status).toBe("failed");
+  });
+});
+
+// Vorfall 24.12.2026 (Job d0534eb3, Karte t_ec735bb9): der libc6-postinst rief
+// `systemctl daemon-reexec`; eine einzige `status`-Abfrage in diesem Fenster sah die
+// Unit nicht als aktiv und meldete den Lauf als gescheitert, der danach mit success
+// endete. Ein stilles Ende gilt seitdem erst nach mehrfacher Bestätigung: der Prozess
+// des Laufs ist weg, systemctl antwortet sauber inactive/failed, und das jedes Mal.
+describe("cockpit-host-run: end of the run unit (daemon-reexec, t_ec735bb9)", () => {
+  const statePath = () => path.join(dir, "runs", "job-1", "state.json");
+  const probes = () => (existsSync(path.join(dir, "is-active.log")) ? readFileSync(path.join(dir, "is-active.log"), "utf8").trim().split("\n").filter(Boolean).length : 0);
+  // A run that is still going as far as state.json tells, without a living payload
+  // (as after a crash, or a state written before the payload record existed).
+  const runningState = (patch: Record<string, unknown> = {}) => {
+    run(["start"], request(manifest()));
+    const saved = JSON.parse(readFileSync(statePath(), "utf8"));
+    const running = { ...saved, phase: "running", status: "running", finishedAt: null, error: null, updatedAt: new Date().toISOString(), ...patch };
+    writeFileSync(statePath(), JSON.stringify(running));
+    return running;
+  };
+  const waitFor = async (what: () => boolean, ms = 20_000) => {
+    const deadline = Date.now() + ms;
+    while (!what() && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 50));
+    return what();
+  };
+  const finished = () => existsSync(statePath()) && JSON.parse(readFileSync(statePath(), "utf8")).phase === "finished";
+
+  it("keeps a live run going while systemd re-executes (libc6 postinst) and reports its real result", async () => {
+    // The step behaves like the libc6 postinst: it re-executes systemd (attrappe in
+    // the steps' PATH opens the window), then works on while systemd is away.
+    write(path.join(dir, "bin", "systemctl"), [
+      "#!/bin/bash",
+      `[ "$1" = daemon-reexec ] && touch "${dir}/reexec"`,
+      "exit 0",
+    ].join("\n"));
+    writeFileSync(path.join(dir, "step-hold"), "");
+    const libc = `systemctl daemon-reexec; n=0; while [ -e ${dir}/step-hold ] && [ $n -lt 1200 ]; do sleep 0.1; n=$((n+1)); done; echo 'Setting up libc6:amd64'`;
+    const m = manifest({ steps: [{ name: "stage 1 upgrade", run: libc, timeoutSeconds: 30 }], checks: [{ name: "done", run: "true", timeoutSeconds: 30 }] });
+    expect(run(["start"], request(m), { STUB_SYSTEMD_RUN_DETACH: "1" }).code).toBe(0);
+    expect(await waitFor(() => existsSync(path.join(dir, "reexec")))).toBe(true);
+    // systemd does not answer at all (bus error, nothing on stdout).
+    expect(status().state).toMatchObject({ phase: "running", status: "running" });
+    // systemd answers wrongly "inactive": the living payload still wins.
+    writeFileSync(path.join(dir, "reexec-inactive"), "");
+    expect(status().state).toMatchObject({ phase: "running", status: "running" });
+    expect(JSON.parse(readFileSync(statePath(), "utf8")).payload).toMatchObject({ pid: expect.any(Number), start: expect.any(String), boot: "boot-a" });
+    rmSync(path.join(dir, "reexec"));
+    rmSync(path.join(dir, "reexec-inactive"));
+    rmSync(path.join(dir, "step-hold"));
+    expect(await waitFor(finished)).toBe(true);
+    const { state, logTail } = status();
+    expect(state).toMatchObject({ phase: "finished", status: "success", error: null });
+    expect(logTail).toContain("run finished: success");
+  }, 30_000);
+
+  it("never takes an unclear systemctl answer for an end", () => {
+    runningState();
+    writeFileSync(path.join(dir, "reexec"), "");
+    expect(status().state).toMatchObject({ phase: "running", status: "running" });
+    expect(probes()).toBe(1);
+    // Unknown words are unclear as well.
+    rmSync(path.join(dir, "reexec"));
+    writeFileSync(path.join(dir, "unit-states"), "unknown\n");
+    expect(status().state).toMatchObject({ phase: "running", status: "running" });
+  });
+
+  it("needs every read to show the end: one inactive between active reads is no end", () => {
+    runningState();
+    writeFileSync(path.join(dir, "unit-states"), "inactive\ninactive\nactive\n");
+    expect(status().state).toMatchObject({ phase: "running", status: "running" });
+    expect(probes()).toBe(3);
+  });
+
+  it("takes the run's own result when it arrives between the reads", () => {
+    const running = runningState();
+    writeFileSync(path.join(dir, "finish-on-probe"), JSON.stringify({ ...running, phase: "finished", status: "success", finishedAt: new Date().toISOString() }));
+    expect(status().state).toMatchObject({ phase: "finished", status: "success", error: null });
+  });
+
+  it("fails a run only after the end is confirmed by every read", () => {
+    runningState({ payload: { pid: 2147483646, start: "1", boot: "boot-a" } });
+    const { state } = status();
+    expect(state).toMatchObject({ phase: "finished", status: "failed" });
+    expect(state.error).toContain("the run unit ended without a result (time limit or crash)");
+    expect(state.error).toContain("confirmed by 3 reads");
+    expect(probes()).toBe(3);
+  });
+
+  it("keeps the door shut for a second run while systemd does not answer about the first", () => {
+    runningState();
+    writeFileSync(path.join(dir, "reexec"), "");
+    const second = run(["start"], request(manifest(), {}, "job-2"));
+    expect(second.code).toBe(75);
+    expect(second.stderr).toContain("another host run is active: job-1");
+    rmSync(path.join(dir, "reexec"));
+    // The refusal exits inside the start lock and leaves it for its five minutes
+    // (behaviour before this change, too); here only the answer about job-1 counts.
+    rmSync(path.join(dir, "runs", ".start.lock"), { recursive: true, force: true });
+    expect(run(["start"], request(manifest(), {}, "job-2")).code).toBe(0);
   });
 });
 
