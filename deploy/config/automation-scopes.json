@@ -1,7 +1,8 @@
 {
-  "comment": "Routes of James' automation token (account hermes-automation, label hermes-tresor). Measured 08.11.2026 on the VPS and on Lab0 (identical): every route of apps/api/src/app.ts called with the token, 403 'not authorized for this endpoint' = not in scope. Used by deploy/helpers/cockpit-automation-token-seed for a fresh instance (role box). No approval, inbox, borg, schedule or admin route: automation tokens never approve their own work. Added 19.12.2026 (card t_24e34c29, not measured): POST /api/hermes/jobs/:jobId/plan-review, the orderer's answer to a plan review, which is no approval.",
+  "comment": "Routes of James' automation token (account hermes-automation, label hermes-tresor). Measured 08.11.2026 on the VPS and on Lab0 (identical): every route of apps/api/src/app.ts called with the token, 403 'not authorized for this endpoint' = not in scope. Used by deploy/helpers/cockpit-automation-token-seed for a fresh instance (role box). No approval, inbox, borg, schedule or admin route: automation tokens never approve their own work. Added 19.12.2026 (card t_24e34c29, not measured): POST /api/hermes/jobs/:jobId/plan-review, the orderer's answer to a plan review, which is no approval. Added 22.12.2026 (card t_7bde8a77, not measured): GET /api/hermes/events, the read-only job event stream (same owner filter as GET /api/hermes/jobs/:jobId, doc/setup/agent-events.md).",
   "scopes": [
     "GET /api/agents",
+    "GET /api/hermes/events",
     "GET /api/hermes/jobs/:jobId",
     "GET /api/me",
     "GET /api/runbooks",

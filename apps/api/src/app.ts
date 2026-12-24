@@ -20,7 +20,7 @@ import type {
 } from "@wireguard-ops-cockpit/domain";
 import { createTmuxAdapter, type TmuxAdapter } from "@wireguard-ops-cockpit/tmux-adapter";
 import { AUTH_COOKIE, clearAuthCookie, parseCookies, serializeAuthCookie } from "./auth.js";
-import { loadConfig, type AppConfig } from "./config.js";
+import { EVENT_STREAM_DEFAULTS, loadConfig, type AppConfig } from "./config.js";
 import { CockpitDatabase } from "./db.js";
 import {
   computeAgentManifestDigest,
@@ -43,6 +43,7 @@ import {
 import { generateRunbookSafetyReview, type SafetyReviewRunner } from "./safety-review.js";
 import { activationAction, activationReason, capabilityExecution, hostRunExecution, selfUpdateVerifierNote, typedActionsExecution, type TypedActionOutput, type TypedExecution } from "./self-update-activation.js";
 import { boundedVerifierPrompt } from "./verifier-prompt.js";
+import { filterSensitiveContent } from "./sensitive-content.js";
 import { BREAKER_WINDOW_MS, OPERATION_PATTERN, breakerKeyFor, breakerReason, evaluateBreaker } from "./circuit-breaker.js";
 import { BrokerAgentError, brokerSocketForRole, isAgentEngine, runBrokerAgentWithEngine, type AgentEngine } from "./agent-broker.js";
 import { runDynamicCapability, runExecutorAction, type ExecutorActionKind } from "./executor-broker.js";
@@ -134,9 +135,14 @@ import {
 import { forgejoApiFetch, loadHostRunPackage, type ForgejoFetch, type PackageSource } from "./host-run-package.js";
 import { checkHostRunSyntax, hostRunPlanPreview, syntaxFindingText } from "./host-run-syntax.js";
 import { createTelegramApproval, telegramBotCall, type TelegramCall } from "./telegram-approval.js";
+import { EventStreamHub, parseLastEventId } from "./event-stream.js";
+import { JOB_EVENT_FORMAT, eventMatcher, parseEventFilter } from "./job-events.js";
 
 interface AppOptions {
   config?: AppConfig;
+  // The database; defaults to config.dbPath. Tests hand in the instance they
+  // change jobs through, so its journal reaches the app's event streams.
+  database?: CockpitDatabase;
   bootstrapUsers?: Array<{ username: string; password: string; role?: UserSummary["role"] }>;
   safetyReviewRunner?: SafetyReviewRunner;
   // The isolated reviewer of a self-update's code (prompt in, raw answer out).
@@ -859,7 +865,7 @@ export async function createApp(options: AppOptions = {}) {
     throw new Error("COCKPIT_REQUIRE_MODEL_DIVERSITY requires different planner and safety models");
   }
 
-  const database = new CockpitDatabase(config.dbPath);
+  const database = options.database ?? new CockpitDatabase(config.dbPath);
   const tmux = options.tmuxAdapter || createTmuxAdapter(config.tmuxMode);
   const agents = listAgents(config.plannerRuntime);
   const scripts = listScripts();
@@ -1426,19 +1432,6 @@ export async function createApp(options: AppOptions = {}) {
     });
   }
 
-  function filterSensitiveContent(text: string): string {
-    // Remove API keys, tokens, passwords, and debug noise from output
-    return text
-      .replace(/sk-ant-[A-Za-z0-9_-]{20,}/g, "[REDACTED:CLAUDE_LOGIN]")
-      .replace(/sk-[a-zA-Z0-9]{20,}/g, "[REDACTED:API_KEY]")
-      .replace(/glpat-[a-zA-Z0-9_.-]{20,}/g, "[REDACTED:TOKEN]")
-      .replace(/eyJ[a-zA-Z0-9_-]{20,}\.[a-zA-Z0-9_-]{20,}\.[a-zA-Z0-9_-]{20,}/g, "[REDACTED:JWT]")
-      .replace(/password[=:]\s*\S+/gi, "password=[REDACTED]")
-      .replace(/passphrase[=:]\s*\S+/gi, "passphrase=[REDACTED]")
-      .replace(/timestamp=.*level=.*/g, "")  // Remove debug log lines
-      .replace(/^\s*\n/gm, "");              // Remove blank lines from removed logs
-  }
-
   function extractAnswer(rawOutput: string): string {
     // Extract the actual answer from opencode output (after "exiting loop", before "disposing")
     const lines = rawOutput.split("\n");
@@ -1703,9 +1696,26 @@ export async function createApp(options: AppOptions = {}) {
     : null;
   if (telegramApproval) app.telegramApprovalTick = telegramApproval.tick;
 
+  // Ereignisstrom für Agenten (Karte t_7bde8a77, doc/setup/agent-events.md):
+  // nur mit COCKPIT_EVENTS_SSE=on; sonst schreibt kein Job-Schreibpfad ins Journal.
+  const eventSettings = config.eventStream ?? EVENT_STREAM_DEFAULTS;
+  const eventHub = config.eventsSse ? new EventStreamHub(eventSettings, database.jobEvents, JOB_EVENT_FORMAT) : null;
+  if (eventHub) {
+    database.jobEvents.enable({
+      instance: config.instanceRole ?? null, settings: eventSettings, log: (line) => console.log(line),
+      operatorLink: (job) => withOperatorLink(job).operatorLink ?? null,
+      ownerOf: (jobId) => database.getJobOwnerId(jobId),
+      waitingJobs: () => database.listJobsByStatus("hermes-change", "blocked_user_approval"),
+    });
+  }
+  const expiryInterval = eventHub ? setInterval(() => database.jobEvents.recordExpiredApprovals(), eventSettings.expiryCheckMs) : null;
+  expiryInterval?.unref();
+  app.addHook("preClose", async () => eventHub?.closeAll());
+
   app.addHook("onClose", async () => {
     clearInterval(schedulerInterval);
     if (telegramInterval) clearInterval(telegramInterval);
+    if (expiryInterval) clearInterval(expiryInterval);
     database.close();
   });
 
@@ -3297,6 +3307,25 @@ export async function createApp(options: AppOptions = {}) {
       : database.getJobForActor(jobId, actor.id);
     if (!job) return reply.code(404).send({ message: "job not found" });
     return { job: withOperatorLink(job) };
+  });
+
+  // Rein lesend, Besitzerfilter wie GET /api/hermes/jobs/:jobId (event-stream.ts, job-events.ts).
+  app.get("/api/hermes/events", async (request, reply) => {
+    const actor = await requireActor(request, reply, database);
+    if (!actor) return;
+    if (!eventHub) return reply.code(503).send({ message: "event stream disabled on this instance" });
+    const query = (request.query || {}) as Record<string, unknown>;
+    const parsed = parseEventFilter(query);
+    if ("field" in parsed) return reply.code(400).send({ message: `field ${parsed.field}: invalid filter value`, field: parsed.field });
+    const lastEventId = parseLastEventId(request.headers["last-event-id"], query.lastEventId);
+    if (lastEventId === undefined) return reply.code(400).send({ message: "field lastEventId: expected a decimal event id", field: "lastEventId" });
+    const admission = eventHub.admit(actor.id);
+    if (!admission.ok) {
+      if (admission.report) database.createAudit({ actorId: actor.id, action: "hermes.events.limit", targetType: "event-stream", targetId: actor.id, details: {} });
+      return reply.code(429).header("Retry-After", "5").send({ message: "too many event streams" });
+    }
+    reply.hijack();
+    await eventHub.stream(reply.raw, { actorKey: actor.id, lastEventId, matches: eventMatcher(parsed.filter, actor) });
   });
 
   // Prüft einen gespeicherten Envelope gegen den Job: Signatur, Bindung und
