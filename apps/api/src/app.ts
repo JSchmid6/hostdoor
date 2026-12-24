@@ -258,7 +258,13 @@ const HOST_RUN_BUSY = /another host run is (?:active|starting)/;
 const HOST_RUN_SLOT_POLL_MS = 15_000;
 const HOST_RUN_SLOT_WAIT_MS = 24 * 60 * 60 * 1000;
 // Abstand zum Ablauf des Envelopes: Der Helfer prüft ihn beim Start; liegt die
-// Frist näher, wird sie vor dem Startversuch erneuert.
+// Frist näher, wird sie vor dem Startversuch erneuert. Zugleich die kleinste
+// Restfrist, mit der ein wartender Job startet: Bleibt bis zur Obergrenze der
+// Reihe weniger, endet er als blocked_runner_busy, statt eine Frist an den
+// Helfer zu reichen, die auf dem Weg dorthin verfällt (Karte t_3b717f1d). 60 s
+// sind vier Wartetakte und decken Startmarke, Broker und sudo reichlich; die
+// Freigabefrist ist mindestens 1 min (config.ts), eine Erneuerung bleibt also
+// nie darunter.
 const HOST_RUN_SLOT_MARGIN_MS = 60_000;
 // So lange nach einem angefragten Start, der nie bestätigt wurde, gilt ein
 // „no host run <job>“ des Helfers als endgültig: Die Startsperre des Helfers
@@ -2531,7 +2537,7 @@ export async function createApp(options: AppOptions = {}) {
       // In der Reihe (nach einer Abweisung): Frist erneuern, bevor sie den Start
       // verhindert. Ein Job ohne Abweisung behält seine Frist unverändert.
       if (refusals > 0 && Date.parse(envelope.expiresAt) - Date.now() < HOST_RUN_SLOT_MARGIN_MS + hostRunSlotPollMs) {
-        if (!(Date.now() < waitUntil)) throw new HostRunBusyError(`the host stayed busy with another run until the job's queue limit (${new Date(waitUntil).toISOString()}); nothing was executed`);
+        if (waitUntil - Date.now() < HOST_RUN_SLOT_MARGIN_MS) throw new HostRunBusyError(`the host stayed busy with another run until the job's queue limit (${new Date(waitUntil).toISOString()}); nothing was executed`);
         const previousExpiresAt = envelope.expiresAt;
         envelope = extendQueuedExecutionEnvelope(envelope, config.executionEnvelopeSecret, config.approvalTtlMinutes, new Date(waitUntil));
         extensions += 1;

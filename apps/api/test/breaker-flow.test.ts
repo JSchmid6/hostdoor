@@ -401,7 +401,7 @@ describe("change circuit breaker through the API", () => {
 
   it("keeps a queued job's approval alive: the envelope gets a fresh expiry, same content", async () => {
     // Freigabefenster 1,2 s, Host 2 s belegt: Ohne neue Frist käme der Start zu spät.
-    const flow = await setup({ approvalTtlMinutes: 0.02 }, { pollMs: 100, waitMs: 60_000, clockMs: 100 });
+    const flow = await setup({ approvalTtlMinutes: 0.02 }, { pollMs: 100, waitMs: 120_000, clockMs: 100 });
     flow.host.status = "success";
     flow.host.busy = 20;
     const job = await flow.submit({ operation: "t_queue_extend" });
@@ -422,7 +422,7 @@ describe("change circuit breaker through the API", () => {
 
   it("keeps the operator's approval while the approved job waits for the host", async () => {
     // Vorfall 24.10.2026 (Job a6ffb1fb): freigegeben, dann hinter einem anderen Lauf verfallen.
-    const flow = await setup({ approvalTtlMinutes: 0.02 }, { pollMs: 100, waitMs: 60_000, clockMs: 100 });
+    const flow = await setup({ approvalTtlMinutes: 0.02 }, { pollMs: 100, waitMs: 120_000, clockMs: 100 });
     flow.host.plan = plan.replace('"risk":["contained"]', '"risk":["exposure"]');
     const blocked = await flow.submit({ operation: "t_queue_approved" });
     expect(blocked.status).toBe("blocked_user_approval");
@@ -452,6 +452,41 @@ describe("change circuit breaker through the API", () => {
     expect(last.manifestHash).toBe((blocked.output?.envelope as { manifestHash: string }).manifestHash);
     expect(Date.parse(last.expiresAt)).toBeGreaterThan(Date.parse(first.expiresAt));
     expect(flow.inspect.hasAudit("hermes.host_run.envelope_extended", blocked.id)).toBe(true);
+  }, 15_000);
+
+  // Karte t_3b717f1d: Bleibt bis zur Obergrenze der Reihe weniger als der
+  // Sicherheitsabstand (60 s, HOST_RUN_SLOT_MARGIN_MS), startet nichts mehr; vorher
+  // reichte die letzte Verlängerung eine Frist bis genau notAfter an den Helfer.
+  it("starts nothing when less than the safety margin is left before the queue limit", async () => {
+    const flow = await setup({ approvalTtlMinutes: 0.02 }, { pollMs: 100, waitMs: 30_000, clockMs: 100 });
+    flow.host.status = "success";
+    flow.host.busy = 1;
+    const job = await flow.submit({ operation: "t_queue_margin" });
+    expect(job.status).toBe("blocked_runner_busy");
+    // Nur der erste, abgewiesene Startversuch erreichte den Helfer.
+    expect(flow.executorCalls.filter((call) => call.payload.action === "host.run")).toHaveLength(1);
+    expect(flow.executorCalls.some((call) => call.payload.action === "host.status")).toBe(false);
+    expect(job.output?.executionStartedAt).toBeUndefined();
+    expect(job.output?.hostRunStartedAt).toBeUndefined();
+    expect(flow.explanationOf(job).reason).toContain("queue limit");
+    expect(flow.explanationOf(job).reason).toContain("nothing was executed");
+    expect(flow.inspect.hasAudit("hermes.host_run.envelope_extended", job.id)).toBe(false);
+    expect(flow.inspect.hasAudit("hermes.host_run.started", job.id)).toBe(false);
+    expect(flow.inspect.hasAudit("hermes.change.failed", job.id)).toBe(false);
+  }, 15_000);
+
+  it("still starts a queued job with enough time left before the queue limit", async () => {
+    const flow = await setup({ approvalTtlMinutes: 0.02 }, { pollMs: 100, waitMs: 90_000, clockMs: 100 });
+    flow.host.status = "success";
+    flow.host.busy = 1;
+    const job = await flow.submit({ operation: "t_queue_margin_ok" });
+    expect(job.status).toBe("completed");
+    const starts = flow.executorCalls.filter((call) => call.payload.action === "host.run");
+    expect(starts).toHaveLength(2);
+    const queue = job.output?.hostRunQueue as { notAfter: string };
+    expect(Date.parse(starts[1].payload.envelope.expiresAt)).toBeLessThanOrEqual(Date.parse(queue.notAfter));
+    expect(flow.inspect.hasAudit("hermes.host_run.envelope_extended", job.id)).toBe(true);
+    expect(flow.inspect.hasAudit("hermes.host_run.started", job.id)).toBe(true);
   }, 15_000);
 
   it("waits in the queue no longer than its limit, even with fresh expiries", async () => {

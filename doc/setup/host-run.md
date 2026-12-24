@@ -591,7 +591,9 @@ Scope (`deploy/config/automation-scopes.json` gilt nur für neu angelegte Konten
   Policy-Hash, `gatePassed`/`operatorApproved` unverändert, nur `issuedAt`/`expiresAt` neu, neu
   signiert; Audit `hermes.host_run.envelope_extended`, Zähler `hostRunQueue.extensions`). Er
   wartet höchstens 24 Stunden ab der ersten Abweisung (`hostRunQueue.notAfter`); keine neue Frist
-  reicht darüber hinaus. Findet er bis dahin keinen Platz, endet er als `blocked_runner_busy`: Auf dem
+  reicht darüber hinaus. Bleiben bis dahin weniger als 60 s (Sicherheitsabstand, vier Wartetakte;
+  Karte t_3b717f1d), startet er nicht mehr: Eine Frist, die auf dem Weg zum Helfer verfiele, endete
+  sonst als `failed_execution`. Findet er bis dahin keinen Platz, endet er als `blocked_runner_busy`: Auf dem
   Host lief nichts, der Job ist wiederholbar und zählt nicht zum Circuit Breaker. Beim Warten darf
   James ihn zurückziehen, solange er nicht freigegeben ist. Ein freigegebener Job wartet bis zum
   Start oder bis zur Obergrenze; zurückziehen kann ihn James nicht. Ein API-Neustart plant ihn neu, wie einen Job in der Prüfung.
