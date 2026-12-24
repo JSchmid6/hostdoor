@@ -306,7 +306,7 @@ function packageIntact(jobId, manifest) {
 }
 
 // ── Schwärzen ──────────────────────────────────────────────────────────────
-// Die Muster wie redactSecrets in apps/api/src/update-review.ts, dazu jede
+// Die Muster wie redactSecrets in apps/api/src/update-review-diff.ts, dazu jede
 // Zuweisung an einen Namen, der nach Geheimnis klingt, und die wörtlichen Werte
 // der Cockpit-eigenen Geheimnisse (api.env, executor.env, contabo.env): der
 // Lauf ist root und kann sie lesen, das Protokoll darf sie nie enthalten.
