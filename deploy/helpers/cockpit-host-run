@@ -370,10 +370,53 @@ function settleLostReboot(state) {
   return state;
 }
 function bootId() { try { return readFileSync(BOOT_ID_FILE, "utf8").trim(); } catch { return "unknown"; } }
-function unitActive(unit) {
-  const out = spawnSync(SYSTEMCTL, ["is-active", unit], { encoding: "utf8", timeout: 15000 });
-  return /^(?:active|activating|deactivating|reloading)$/.test((out.stdout || "").trim());
+
+// ── Lebt der Lauf noch? ────────────────────────────────────────────────────
+// Vorfall 24.12.2026 (Job d0534eb3, Karte t_ec735bb9): der libc6-postinst ruft
+// `systemctl daemon-reexec`. Genau in diesem Fenster fragte `status` einmal
+// `systemctl is-active`, bekam keine Antwort „active“ und meldete den Lauf als
+// gescheitert; der Lauf lief weiter und endete mit success, die API hatte das
+// falsche Ergebnis da schon übernommen. Darum:
+//  1. Der Prozess des Laufs selbst (pid + Startzeit aus /proc, im Zustand
+//     gespeichert) ist das stärkste Zeichen: lebt er, läuft der Lauf — gleich,
+//     was systemd gerade sagt.
+//  2. systemctl zählt nur mit einer sauberen Antwort als Ende (inactive,
+//     failed). Leere Ausgabe, Bus-Fehler, Zeitlimit oder Unbekanntes heißt
+//     „unklar“, und unklar ist nie ein Ende.
+//  3. `status` wertet ein Ende erst nach UNIT_END_PROBES Lesungen im Abstand
+//     von UNIT_END_GAP_MS, und liest dabei jedes Mal den Zustand neu: hat der
+//     Lauf inzwischen sein Ergebnis geschrieben, gilt das Ergebnis.
+const PROC = env.HOST_RUN_PROC || "/proc";
+const UNIT_END_PROBES = 3;
+const UNIT_END_GAP_MS = /^\d+$/.test(env.HOST_RUN_UNIT_END_GAP_MS || "") ? Number.parseInt(env.HOST_RUN_UNIT_END_GAP_MS, 10) : 3000;
+// Startzeit eines Prozesses (Feld 22 von /proc/<pid>/stat, Ticks seit dem
+// Hochfahren); mit der pid zusammen innerhalb eines Boots eindeutig.
+function processStart(pid) {
+  try {
+    const stat = readFileSync(`${PROC}/${pid}/stat`, "utf8");
+    return stat.slice(stat.lastIndexOf(")") + 2).split(" ")[19] || null;
+  } catch { return null; }
 }
+function payloadAlive(state) {
+  const own = state.payload;
+  if (!own || !Number.isInteger(own.pid) || typeof own.start !== "string" || own.boot !== bootId()) return false;
+  return processStart(own.pid) === own.start;
+}
+// "active" | "ended" | "unclear" — nur eine saubere Antwort ist ein Ende.
+function unitProbe(unit) {
+  const out = spawnSync(SYSTEMCTL, ["is-active", unit], { encoding: "utf8", timeout: 15000 });
+  if (out.error || out.signal || out.status === null) return "unclear";
+  const text = (out.stdout || "").trim();
+  if (/^(?:active|activating|deactivating|reloading|refreshing)$/.test(text)) return "active";
+  if (/^(?:inactive|failed)$/.test(text)) return "ended";
+  return "unclear";
+}
+// Für die Startsperre: im Zweifel läuft der andere Lauf noch (fail closed —
+// sonst begänne ein zweiter Root-Lauf neben apt).
+function runLive(state) {
+  return payloadAlive(state) || unitProbe(state.unit || unitName(state.jobId)) !== "ended";
+}
+function sleepMs(ms) { if (ms > 0) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms); }
 
 let redact = (line) => line;
 let logPath = null;
@@ -455,7 +498,7 @@ function startLocked(manifest, envelope, files = null) {
     let state;
     try { state = readState(other); } catch { continue; }
     if (other === envelope.jobId) fail(`host run ${other} exists already`, 75);
-    if (ACTIVE_PHASES.has(state.phase) && (state.phase === "rebooting" || state.phase === "resuming" || unitActive(unitName(other)))) fail(`another host run is active: ${other}`, 75);
+    if (ACTIVE_PHASES.has(state.phase) && (state.phase === "rebooting" || state.phase === "resuming" || runLive(state))) fail(`another host run is active: ${other}`, 75);
   }
   const dir = runDir(envelope.jobId);
   mkdirSync(dir, { mode: 0o700 });
@@ -479,15 +522,38 @@ function startLocked(manifest, envelope, files = null) {
 }
 
 // ── status ─────────────────────────────────────────────────────────────────
+// Darf dieser Zustand ein stilles Ende sein? Nicht, solange der Lauf auf das
+// Hochfahren wartet oder eben fortgesetzt wird.
+function mayHaveEnded(state) {
+  const resumingNow = state.phase === "resuming" && Date.now() - Date.parse(state.updatedAt) < RESUME_GRACE_MS;
+  return ACTIVE_PHASES.has(state.phase) && state.phase !== "rebooting" && !resumingNow;
+}
+// Ein Ende ohne Ergebnis gilt erst, wenn UNIT_END_PROBES Lesungen hintereinander
+// es zeigen: Zustand ohne Ergebnis, Prozess des Laufs weg, systemctl sauber
+// „inactive“/„failed“. Jede Lesung holt den Zustand neu (das Ergebnis des
+// Laufs schlägt jede Unit-Abfrage); eine unklare Antwort beendet die Prüfung
+// ohne Urteil — der Lauf gilt weiter als laufend, die API fragt wieder.
+function confirmedEnd(jobId, first) {
+  let state = first;
+  for (let probe = 1; ; probe += 1) {
+    if (!mayHaveEnded(state) || payloadAlive(state) || unitProbe(state.unit) !== "ended") return { state, ended: false };
+    if (probe >= UNIT_END_PROBES) return { state, ended: true };
+    sleepMs(UNIT_END_GAP_MS);
+    try { state = readState(jobId); } catch { return { state, ended: false }; }
+  }
+}
+
 function status(jobId) {
   if (!JOB_ID.test(jobId || "")) fail("invalid job id");
   let state;
   try { state = readState(jobId); } catch { fail(`no host run ${jobId}`, 66); }
   // Eine Unit, die ohne Ergebnis endete (Zeitlimit, Absturz), ist gescheitert —
   // ausser sie wartet gerade auf das Hochfahren oder wird eben fortgesetzt.
-  const resumingNow = state.phase === "resuming" && Date.now() - Date.parse(state.updatedAt) < RESUME_GRACE_MS;
-  if (ACTIVE_PHASES.has(state.phase) && state.phase !== "rebooting" && !resumingNow && !unitActive(state.unit)) {
-    state = { ...state, phase: "finished", status: "failed", error: state.error || "the run unit ended without a result (time limit or crash)" };
+  // Erst nach mehrfacher Bestätigung (siehe „Lebt der Lauf noch?“).
+  const ended = confirmedEnd(jobId, state);
+  state = ended.state;
+  if (ended.ended) {
+    state = { ...state, phase: "finished", status: "failed", error: state.error || `the run unit ended without a result (time limit or crash); confirmed by ${UNIT_END_PROBES} reads` };
   }
   const path = `${runDir(jobId)}/output.log`;
   let full = null;
@@ -852,6 +918,10 @@ async function payload(jobId) {
   if (state.phase === "finished") fail(`host run ${jobId} is finished`, 75);
   logPath = `${runDir(jobId)}/output.log`;
   redact = redactor();
+  // Wer diesen Lauf trägt: `status` erkennt daran, dass er noch lebt, auch wenn
+  // systemd gerade nicht antwortet (daemon-reexec im libc6-postinst).
+  state.payload = { pid: process.pid, start: processStart(process.pid), boot: bootId() };
+  saveState(state);
 
   if (state.phase === "preflight") {
     log(`== ${now()} host run ${jobId}: ${manifest.name} (ordered by ${state.actorId}, unit ${state.unit})`);
