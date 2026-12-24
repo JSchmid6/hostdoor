@@ -692,7 +692,7 @@ sshd lief nicht mehr.
   Schritt läuft — sonst endete die Unit (`KillMode=control-group`) und systemd beendete apt/dpkg
   mit.
 - **Die anderen Wege**: Die Deploy-Unit des Selbst-Updates hat `TimeoutStartSec=infinity`, die
-  `einspielen`-Unit von `dienste.update` (docker compose) kein `RuntimeMaxSec` mehr. Die
+  `einspielen`-Unit von `dienste.update` (Tests, Fast-Forward, Supervisor-Neustart; kein Docker) kein `RuntimeMaxSec` mehr. Die
   Runner-Rolle (ihr Broker beendet sie nach ihrem Budget mit SIGTERM→SIGKILL) läuft
   ohnehin als `cockpit-runner` (eigene Identität, Karte t_cb81637b) ohne root, sudo und Docker-Socket; die API gibt ihr zusätzlich
   keinen Plan, dessen Text (nicht nur der erste Skriptblock) einen Zustandsschritt nennt — der
