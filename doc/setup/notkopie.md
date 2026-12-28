@@ -51,6 +51,40 @@ und dort nur als `/usr/local/sbin/cockpit-borg-action` (Selbstschutz wie `db-acc
 | `list` | `borgmatic rlist` | lesend |
 | `check` | `borgmatic check --only repository --force`; nie `--repair` (ein Befund geht an Jochen) | lesend |
 | `probe` | Wiederherstellungsprobe: `borgmatic extract --archive latest --path etc/borgmatic/cockpit-sources.patterns` in ein Wegwerf-Verzeichnis, sha256 gegen die Live-Datei | lesend |
+| `list-archive <archiv\|latest> <pfadpraefix>` | zählt, was unter einem Pfadpräfix eines Archivs liegt — nichts wird extrahiert (Karte t_f88eb0a0, unten) | lesend |
+
+### `list-archive` (Karte t_f88eb0a0)
+
+`… notkopie list-archive <archiv|latest> <pfadpraefix>` gibt genau fünf Zeilen aus, nie Rohtext von
+borg oder borgmatic:
+
+```
+archiv=<Name>            (bei latest der aufgelöste Name)
+praefix=<wie angegeben>
+eintraege=<Anzahl Einträge unter dem Präfix, das Präfix selbst eingeschlossen>
+sha256sums=ja|nein       (gibt es genau <praefix>/SHA256SUMS?)
+groesse_bytes=<Summe der Größen der gewöhnlichen Dateien>|unbekannt
+```
+
+* Eingaben (fest, sonst rc 64 ohne borgmatic-Aufruf): Archivname `[A-Za-z0-9._:-]+`, nicht mit `-`
+  beginnend, höchstens 128 Zeichen, oder `latest`. Pfadpräfix: Teile aus `[A-Za-z0-9._-]` (nicht mit
+  `-` beginnend), getrennt durch `/`, ein `/` vorn und hinten erlaubt, kein Teil `.` oder `..`, nicht
+  leer, höchstens 256 Zeichen — also keine Leerzeichen, Globs, `:`-Musterstile oder Shell-Zeichen.
+  Im Archiv stehen Pfade ohne führenden `/`; der Helfer gibt borgmatic die Archivform (`/srv/x/` →
+  `srv/x`). borg vergleicht je Pfadteil: `srv/x` trifft `srv/x` und `srv/x/…`, nicht `srv/x2`
+  (gemessen 28.12.2026 mit borg 1.2.8 aus Ubuntu noble: `--format` mit `{TAB}`, `{type}`, `{size}`,
+  `{path}`, `{archive}`; fehlendes Archiv → rc 2).
+* Aufruf: wie `list`/`probe` über `notkopie_ready`/`notkopie_need`, die Repo-Sperre
+  (`notkopie_lock`, belegt → rc 3) und `notkopie_borgmatic` (alle drei `--override`, Nutzer
+  `notkopie` auf der Box). `latest` löst `rlist --last 1` auf (borgmatic grenzt dabei auf die Archive
+  dieses Hosts ein, `{hostname}-*`), danach `list --archive <name> --path <präfix> --format …`.
+* borgmatic 1.8.3 schreibt auch bei `--verbosity 0` eine Kopfzeile („… Listing archive …“) und borgs
+  Warnungen auf stdout (gemessen 28.12.2026, borg als Attrappe). Gezählt werden darum nur Zeilen mit
+  der festen Marke `cockpit-nk<TAB>` vorn; awk zählt im Strom und liest bis zum Ende (kein großer
+  Puffer, kein SIGPIPE unter `pipefail`). stderr von borgmatic wird verworfen.
+* Fehler (Archiv fehlt, Box nicht erreichbar): eine Zeile auf stderr mit dem rc, keine Zählzeilen,
+  rc wie borgmatic; leeres Repo bei `latest` → rc 1. Ein Präfix ohne Treffer ist kein Fehler
+  (`eintraege=0`).
 
 Es gibt **kein** prune, compact, delete, rdelete, recreate, `key change`, `break-lock`, `--repair`:
 `notkopie_borgmatic` nimmt nur `rcreate|create|rlist|rinfo|list|check|extract` (`rinfo --json` liest
@@ -79,7 +113,7 @@ Beispiel-Manifest (Erstlauf):
 sind `["identity_or_secret"]` (16.12.2026; bis dahin `contained`). Folge: der Risiko-Riegel
 (`hostRunRisksNeedingApproval` in `apps/api/src/host-run.ts`, im Helfer `cockpit-host-run` vor dem
 Start) schickt jeden schreibenden Notkopie-Lauf auch mit jungem Backup und nach `pass` des Türstehers
-zu Jochen, ein Klick im Cockpit. Nur lesende Läufe (`status`, `list`, `check`, `probe`) bleiben
+zu Jochen, ein Klick im Cockpit. Nur lesende Läufe (`status`, `list`, `check`, `probe`, `list-archive`) bleiben
 `["contained"]`. Ob das erklärte Risiko zu den Schritten passt, prüft der Türsteher; ohne Rückweg
 greift ohnehin der Backup-Riegel, unabhängig von der Erklärung.
 
@@ -150,7 +184,11 @@ entfernen — die Daten auf der Platte bleiben (löschen nur Jochen).
 `test/cockpit-borg-action.test.sh` (Abschnitte „notkopie“): Grammatik und Herkunft, `key` überschreibt
 nie und gibt den privaten Teil nie aus, `trust` pinnt einmal und lehnt Abweichungen ab, jeder
 borgmatic-Aufruf nur mit allen drei `--override` (Notkopie-Ziel, eigener `ssh_command`, `after_backup=[]`), nie prune/compact/delete/
-`--repair`, nie das Lab0-Repo, `create` als eigene Unit unter der Sperre, `stop`, `check`, `probe`.
+`--repair`, nie das Lab0-Repo, `create` als eigene Unit unter der Sperre, `stop`, `check`, `probe`,
+`list-archive` (nur die fünf Schlüssel=Wert-Zeilen, kein Rohtext/Geheimnis, Präfix je Pfadteil, unter
+der Sperre, kein extract; Abweisungen ohne borgmatic-Aufruf: `..`, `.`, Leerzeichen, Zeilenumbruch,
+Globs/Shell-Zeichen, `:`, leeres Präfix, `/`, führendes `-`, Überlänge, fremdes Argument, Executor,
+fehlender Schlüssel).
 `apps/api/test/host-run-helper.test.ts`: jede Schreibzeile (`key`, `trust` ed25519/ecdsa, `init`,
 `create`) ist ohne Rückweg keine Ausnahme (`preflight_failed` ohne Freigabe); mit `operatorApproved`
 läuft der Lauf samt Snapshot; `create` mit `exposure` startet ohne Freigabe nie.
