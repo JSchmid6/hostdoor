@@ -2180,7 +2180,12 @@ notkopie_probe() { # Wiederherstellungsprobe: eine feste Datei aus dem jüngsten
 # 28.12.2026, borg als Attrappe). Jede Zeile, die zählt, beginnt darum mit einer
 # festen Marke; awk zählt im Strom (nichts Großes im Speicher, liest bis zum
 # Ende — kein SIGPIPE unter pipefail). `latest` löst rlist --last 1 auf
-# (borgmatic: nur die Archive dieses Hosts, {hostname}-*).
+# (borgmatic: nur die Archive dieses Hosts, {hostname}-*). borg gibt {path}
+# ungeschützt aus: ein Name mit Zeilenumbruch könnte eine Zeile mit der Marke
+# vortäuschen (gemessen mit borg 1.2.8). Darum endet jeder Eintrag mit TAB + //,
+# das in keinem borg-Pfad vorkommt (kein leerer Pfadteil): eine Zeile mit der
+# Marke, aber ohne dieses Ende, ist ein zerbrochener Eintrag — er zählt einmal,
+# seine Folgezeilen bis zum Ende zählen nie.
 readonly NOTKOPIE_LIST_MARK="cockpit-nk"
 readonly NOTKOPIE_PREFIX_MAX=256
 
@@ -2216,14 +2221,16 @@ notkopie_list_archive() { # notkopie_list_archive <archiv|latest> <pfadpraefix> 
       || die "notkopie list-archive: kein jüngstes Archiv im Notkopie-Repo gefunden." 1
   fi
   counts="$(notkopie_borgmatic list --archive "$name" --path "$prefix" \
-      --format "$NOTKOPIE_LIST_MARK{TAB}{type}{TAB}{size}{TAB}{path}{NL}" --verbosity 0 2>/dev/null \
+      --format "$NOTKOPIE_LIST_MARK{TAB}{type}{TAB}{size}{TAB}{path}{TAB}//{NL}" --verbosity 0 2>/dev/null \
     | awk -v m="$NOTKOPIE_LIST_MARK$tab" -v sums="$prefix/SHA256SUMS" '
+        broken { if ($0 ~ /\t\/\/$/) broken = 0; next }
         index($0, m) == 1 {
           split(substr($0, length(m) + 1), f, "\t")
-          path = substr($0, length(m) + length(f[1]) + length(f[2]) + 3)
           n++
           if (f[1] == "-") { if (f[2] ~ /^[0-9]+$/) total += f[2]; else unknown = 1 }
-          if (path == sums) found = 1
+          if ($0 !~ /\t\/\/$/) { broken = 1; next }
+          path = substr($0, length(m) + length(f[1]) + length(f[2]) + 3)
+          if (substr(path, 1, length(path) - 3) == sums) found = 1
         }
         END { printf "%.0f %s %s\n", n, (found ? "ja" : "nein"), (unknown ? "unbekannt" : sprintf("%.0f", total)) }')" || rc=$?
   if [ "$rc" -ne 0 ]; then

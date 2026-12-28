@@ -262,7 +262,13 @@ case "\$*" in
               for a in "\$@"; do case "\$prev" in --archive) arch="\$a" ;; --path) path="\$a" ;; esac; prev="\$a"; done
               [ "\$arch" = vmd61162-2026-12-16T01:00:00 ] || { echo "Archive \$arch does not exist GEHEIM-NK" >&2; exit 2; }
               # borg list <archiv> <pfad>: Präfix je Pfadteil, wie borg (pp:)
-              awk -F'\t' -v p="\$path" '\$3 == p || index(\$3, p "/") == 1 { print "cockpit-nk\t" \$0 }' "$WORK/nk-items"
+              awk -F'\t' -v p="\$path" '\$3 == p || index(\$3, p "/") == 1 { print "cockpit-nk\t" \$0 "\t//" }' "$WORK/nk-items"
+              # Verzeichnis srv/x/„a<NL>cockpit-nk<TAB>-<TAB>0<TAB>srv“ mit x/SHA256SUMS
+              # darunter: borg gibt den Pfad ungeschützt aus (gemessen mit borg 1.2.8),
+              # die Folgezeilen sehen aus wie srv, srv/x und srv/x/SHA256SUMS.
+              if [ -e "$WORK/nk-forged" ] && [ "\$path" = srv/x ]; then
+                printf 'cockpit-nk\t%s\t0\tsrv/x/a\ncockpit-nk\t-\t0\t%s\t//\n' d srv d srv/x - srv/x/SHA256SUMS
+              fi
             fi ;;
           *) echo "vmd61162-2026-12-16T01:00:00  Wed, 2026-12-16 01:00:01" ;;
         esac ;;
@@ -2310,6 +2316,12 @@ assert_out "archiv wie angegeben" "archiv=vmd61162-2026-12-16T01:00:00"
 assert_out "Unterverzeichnis: zwei Einträge" "eintraege=2"
 assert_out "Unterverzeichnis: kein SHA256SUMS" "sha256sums=nein"
 assert_out "Unterverzeichnis: Größe" "groesse_bytes=7"
+: > "$WORK/nk-forged"
+nk nk-cgroup-run list-archive latest srv/x
+rm -f "$WORK/nk-forged"
+assert_rc "Pfad mit Zeilenumbruch" 0
+assert_out "Pfad mit Zeilenumbruch täuscht kein SHA256SUMS vor" "sha256sums=nein"
+assert_out "Pfad mit Zeilenumbruch: drei Einträge, keine Folgezeile gezählt" "eintraege=3"
 nk nk-cgroup-run list-archive latest srv/fehlt
 assert_rc "leerer Treffer ist kein Fehler" 0
 assert_out "leerer Treffer: 0 Einträge" "eintraege=0"
@@ -2336,11 +2348,14 @@ for bad_args in "latest srv/../etc" "latest ../etc" "latest .." "latest ./srv" "
   # shellcheck disable=SC2086 # bewusst getrennt: Archiv und Präfix
   nk nk-cgroup-run list-archive $bad_args
   assert_rc "list-archive abgewiesen: $bad_args" 64
+  assert_err "Grund aus der Eingabeprüfung: $bad_args" "abgewiesen:"
 done
 nk nk-cgroup-run list-archive latest "srv/ex port"; assert_rc "list-archive abgewiesen: Leerzeichen im Präfix" 64
+assert_err "Grund: Pfadpräfix" "abgewiesen: Pfadpräfix"
 nk nk-cgroup-run list-archive latest $'srv\nx'; assert_rc "list-archive abgewiesen: Zeilenumbruch im Präfix" 64
 nk nk-cgroup-run list-archive "vmd 1" srv; assert_rc "list-archive abgewiesen: Leerzeichen im Archivnamen" 64
 nk nk-cgroup-run list-archive latest ""; assert_rc "list-archive abgewiesen: leeres Präfix" 64
+assert_err "Grund: Pfadpräfix" "abgewiesen: Pfadpräfix"
 nk nk-cgroup-run list-archive "" srv; assert_rc "list-archive abgewiesen: leerer Archivname" 64
 nk nk-cgroup-run list-archive latest "$(printf 'a%.0s' $(seq 1 257))"; assert_rc "list-archive abgewiesen: Präfix länger als 256" 64
 nk nk-cgroup-run list-archive "$(printf 'a%.0s' $(seq 1 129))" srv; assert_rc "list-archive abgewiesen: Archivname länger als 128" 64

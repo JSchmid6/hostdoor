@@ -82,6 +82,11 @@ groesse_bytes=<Summe der Größen der gewöhnlichen Dateien>|unbekannt
   Warnungen auf stdout (gemessen 28.12.2026, borg als Attrappe). Gezählt werden darum nur Zeilen mit
   der festen Marke `cockpit-nk<TAB>` vorn; awk zählt im Strom und liest bis zum Ende (kein großer
   Puffer, kein SIGPIPE unter `pipefail`). stderr von borgmatic wird verworfen.
+* borg gibt `{path}` ungeschützt aus: ein Verzeichnisname mit Zeilenumbruch erzeugt Folgezeilen, die
+  wie Einträge mit der Marke aussehen (gemessen mit borg 1.2.8, so ließe sich `sha256sums=ja`
+  vortäuschen). Jeder Eintrag endet darum mit `<TAB>//` — `//` kommt in keinem borg-Pfad vor. Eine
+  Zeile mit Marke, aber ohne dieses Ende, ist ein zerbrochener Eintrag: er zählt einmal, seine
+  Folgezeilen bis zum Ende nie, und sein Pfad ist nie `<praefix>/SHA256SUMS`.
 * Fehler (Archiv fehlt, Box nicht erreichbar): eine Zeile auf stderr mit dem rc, keine Zählzeilen,
   rc wie borgmatic; leeres Repo bei `latest` → rc 1. Ein Präfix ohne Treffer ist kein Fehler
   (`eintraege=0`).
@@ -186,7 +191,7 @@ nie und gibt den privaten Teil nie aus, `trust` pinnt einmal und lehnt Abweichun
 borgmatic-Aufruf nur mit allen drei `--override` (Notkopie-Ziel, eigener `ssh_command`, `after_backup=[]`), nie prune/compact/delete/
 `--repair`, nie das Lab0-Repo, `create` als eigene Unit unter der Sperre, `stop`, `check`, `probe`,
 `list-archive` (nur die fünf Schlüssel=Wert-Zeilen, kein Rohtext/Geheimnis, Präfix je Pfadteil, unter
-der Sperre, kein extract; Abweisungen ohne borgmatic-Aufruf: `..`, `.`, Leerzeichen, Zeilenumbruch,
+der Sperre, kein extract, Pfad mit Zeilenumbruch täuscht nichts vor; Abweisungen ohne borgmatic-Aufruf: `..`, `.`, Leerzeichen, Zeilenumbruch,
 Globs/Shell-Zeichen, `:`, leeres Präfix, `/`, führendes `-`, Überlänge, fremdes Argument, Executor,
 fehlender Schlüssel).
 `apps/api/test/host-run-helper.test.ts`: jede Schreibzeile (`key`, `trust` ed25519/ecdsa, `init`,
