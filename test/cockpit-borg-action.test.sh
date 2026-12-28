@@ -48,6 +48,8 @@
 #   * Nice=10 und IOSchedulingClass=idle auf den check/repair-Units (R3) — und
 #     nicht auf der kurzen status-Abfrage,
 #   * check/repair ohne borgmatic (Kiste) => rc=67, Startfehler => rc=69,
+#   * notkopie list-archive: nur feste Schlüssel=Wert-Zeilen, kein borg-Rohtext,
+#     strenge Eingaben (Archivname, Pfadpräfix), lesend unter der Sperre,
 #   * das Ausweichziel Box (nacht, status je Ziel, ausweichprobe; Abschnitt
 #     „Ausweichziel“ am Ende, doc/setup/ausweichziel.md).
 #
@@ -245,7 +247,31 @@ case "\$*" in
         : > "$WORK/nk-holding"
         h=0; while [ -e "$WORK/nk-hold" ] && [ "\$h" -lt 1200 ]; do sleep 0.1; h=\$((h + 1)); done
         echo "encryption_passphrase: GEHEIM-NK Archive name: vmd61162-2026-12-16T01:00:00" ;;
-      rlist|list) echo "vmd61162-2026-12-16T01:00:00  Wed, 2026-12-16 01:00:01" ;;
+      rlist|list)
+        case "\$*" in
+          *"--format"*)
+            # list-archive: borgmatic 1.8.3 schreibt auch bei --verbosity 0 eine
+            # Kopfzeile und borgs Warnungen auf stdout — beides darf nie durch.
+            if flock -n "\${COCKPIT_BORG_ACTION_LOCK:-/run/lock/cockpit-borg.lock}" true 2>/dev/null; then echo frei; else echo gehalten; fi >> "$WORK/nk-la-lock.log"
+            echo "ssh://notkopie@10.0.0.6/mnt/notkopie/vps-borg: Listing archive"
+            echo "encryption_passphrase: GEHEIM-NK warning: borg-Rohtext"
+            if [ "\$1" = rlist ]; then
+              [ -e "$WORK/nk-empty-repo" ] || printf 'cockpit-nk\t%s\n' vmd61162-2026-12-16T01:00:00
+            else
+              arch=""; path=""; prev=""
+              for a in "\$@"; do case "\$prev" in --archive) arch="\$a" ;; --path) path="\$a" ;; esac; prev="\$a"; done
+              [ "\$arch" = vmd61162-2026-12-16T01:00:00 ] || { echo "Archive \$arch does not exist GEHEIM-NK" >&2; exit 2; }
+              # borg list <archiv> <pfad>: Präfix je Pfadteil, wie borg (pp:)
+              awk -F'\t' -v p="\$path" '\$3 == p || index(\$3, p "/") == 1 { print "cockpit-nk\t" \$0 "\t//" }' "$WORK/nk-items"
+              # Verzeichnis srv/x/„a<NL>cockpit-nk<TAB>-<TAB>0<TAB>srv“ mit x/SHA256SUMS
+              # darunter: borg gibt den Pfad ungeschützt aus (gemessen mit borg 1.2.8),
+              # die Folgezeilen sehen aus wie srv, srv/x und srv/x/SHA256SUMS.
+              if [ -e "$WORK/nk-forged" ] && [ "\$path" = srv/x ]; then
+                printf 'cockpit-nk\t%s\t0\tsrv/x/a\ncockpit-nk\t-\t0\t%s\t//\n' d srv d srv/x - srv/x/SHA256SUMS
+              fi
+            fi ;;
+          *) echo "vmd61162-2026-12-16T01:00:00  Wed, 2026-12-16 01:00:01" ;;
+        esac ;;
       rinfo)
         if flock -n "\${COCKPIT_BORG_ACTION_LOCK:-/run/lock/cockpit-borg.lock}" true 2>/dev/null; then echo frei; else echo gehalten; fi >> "$WORK/nk-rinfo-lock.log"
         echo '[{"repository": {"location": "ssh://notkopie@10.0.0.6/mnt/notkopie/vps-borg"}, "cache": {"stats": {"total_size": 999, "unique_csize": 123456789, "unique_size": 222}}}]' ;;
@@ -2261,6 +2287,88 @@ nk nk-cgroup-run probe
 assert_rc "probe: nichts extrahiert => rc=1" 1
 assert_out "probe: fehlgeschlagen gemeldet" "probe: fehlgeschlagen"
 rm -f "$WORK/nk-no-extract"
+
+echo "== notkopie list-archive =="
+# Archivinhalt als Fixture (Typ, Größe, Pfad wie borg list --format): srv/export2
+# beginnt wie srv/export, gehört aber nicht darunter (Präfix je Pfadteil).
+printf '%s\t%s\t%s\n' d 0 srv/export - 100 srv/export/a.bin - 23 srv/export/SHA256SUMS d 0 srv/export/sub \
+  - 7 "srv/export/sub/b dat" l 0 srv/export/link - 999 srv/export2/x - 5 etc/x > "$WORK/nk-items"
+: > "$WORK/nk-la-lock.log"
+nk nk-cgroup-run list-archive latest /srv/export/
+assert_rc "list-archive latest" 0
+assert_out "archiv aufgelöst" "archiv=vmd61162-2026-12-16T01:00:00"
+assert_out "praefix wie angegeben" "praefix=/srv/export/"
+assert_out "eintraege unter dem Präfix (ohne srv/export2)" "eintraege=6"
+assert_out "SHA256SUMS erkannt" "sha256sums=ja"
+assert_out "Summe der Dateigrößen" "groesse_bytes=130"
+[ "$(grep -cvE '^(archiv|praefix|eintraege|sha256sums|groesse_bytes)=' <<<"$OUT")" = 0 ] && [ "$(wc -l <<<"$OUT")" = 5 ] \
+  && ok "nur die fünf festen Schlüssel=Wert-Zeilen" || bad "fremde Zeilen in der Ausgabe: $OUT"
+assert_no_out "keine borgmatic-Kopfzeile" "Listing archive"
+nk_secret_free "list-archive: kein borg-Rohtext, kein Geheimnis"
+grep -qE '^rlist\|--last\|1\|--format\|cockpit-nk\{TAB\}\{archive\}\{NL\}\|' "$NK_LOG" && ok "latest über rlist --last 1" || bad "rlist-Argumente: $(grep '^rlist' "$NK_LOG")"
+grep -qF 'list|--archive|vmd61162-2026-12-16T01:00:00|--path|srv/export|--format|' "$NK_LOG" \
+  && ok "list mit festem Archiv und Präfix ohne / (Archivform)" || bad "list-Argumente: $(grep '^list|--archive' "$NK_LOG")"
+grep -qE '^extract' <<<"$(grep -F 'srv/export' "$NK_LOG")" && bad "list-archive extrahiert" || ok "list-archive extrahiert nichts"
+[ "$(sort -u "$WORK/nk-la-lock.log")" = gehalten ] && ok "rlist und list unter der Repo-Sperre" || bad "Sperre nicht gehalten: $(cat "$WORK/nk-la-lock.log")"
+nk nk-cgroup-run list-archive vmd61162-2026-12-16T01:00:00 srv/export/sub
+assert_rc "list-archive mit Archivname" 0
+assert_out "archiv wie angegeben" "archiv=vmd61162-2026-12-16T01:00:00"
+assert_out "Unterverzeichnis: zwei Einträge" "eintraege=2"
+assert_out "Unterverzeichnis: kein SHA256SUMS" "sha256sums=nein"
+assert_out "Unterverzeichnis: Größe" "groesse_bytes=7"
+: > "$WORK/nk-forged"
+nk nk-cgroup-run list-archive latest srv/x
+rm -f "$WORK/nk-forged"
+assert_rc "Pfad mit Zeilenumbruch" 0
+assert_out "Pfad mit Zeilenumbruch täuscht kein SHA256SUMS vor" "sha256sums=nein"
+assert_out "Pfad mit Zeilenumbruch: drei Einträge, keine Folgezeile gezählt" "eintraege=3"
+nk nk-cgroup-run list-archive latest srv/fehlt
+assert_rc "leerer Treffer ist kein Fehler" 0
+assert_out "leerer Treffer: 0 Einträge" "eintraege=0"
+assert_out "leerer Treffer: Größe 0" "groesse_bytes=0"
+nk nk-cgroup-run list-archive vmd61162-2099-01-01T00:00:00 srv/export
+assert_rc "fehlendes Archiv: rc von borgmatic" 2
+assert_err "fehlendes Archiv: Grund ohne Rohtext" "list fehlgeschlagen (rc=2)"
+nk_secret_free "fehlendes Archiv: kein borg-Rohtext"
+assert_no_out "fehlendes Archiv: keine Zählzeilen" "eintraege="
+: > "$WORK/nk-empty-repo"
+nk nk-cgroup-run list-archive latest srv/export
+assert_rc "leeres Repo: latest nicht auflösbar" 1
+assert_err "leeres Repo: Grund" "kein jüngstes Archiv"
+rm -f "$WORK/nk-empty-repo"
+: > "$WORK/nk-fail"
+nk nk-cgroup-run list-archive latest srv/export
+assert_rc "Box nicht erreichbar: rc von borgmatic" 2
+nk_secret_free "Box nicht erreichbar: kein Rohtext"
+assert_no_out "Box nicht erreichbar: kein ssh-Rohtext" "Connection timed out"
+rm -f "$WORK/nk-fail"
+NK_BEFORE="$(wc -l < "$NK_LOG")"
+for bad_args in "latest srv/../etc" "latest ../etc" "latest .." "latest ./srv" "latest srv/./x" "latest /" "latest //srv" \
+  "latest -c" "latest srv/*" "latest srv;id" 'latest $(id)' "latest srv:x" "latest re:srv" "a;b srv" "-x srv" "a/b srv" "lat%est srv"; do
+  # shellcheck disable=SC2086 # bewusst getrennt: Archiv und Präfix
+  nk nk-cgroup-run list-archive $bad_args
+  assert_rc "list-archive abgewiesen: $bad_args" 64
+  assert_err "Grund aus der Eingabeprüfung: $bad_args" "abgewiesen:"
+done
+nk nk-cgroup-run list-archive latest "srv/ex port"; assert_rc "list-archive abgewiesen: Leerzeichen im Präfix" 64
+assert_err "Grund: Pfadpräfix" "abgewiesen: Pfadpräfix"
+nk nk-cgroup-run list-archive latest $'srv\nx'; assert_rc "list-archive abgewiesen: Zeilenumbruch im Präfix" 64
+nk nk-cgroup-run list-archive "vmd 1" srv; assert_rc "list-archive abgewiesen: Leerzeichen im Archivnamen" 64
+nk nk-cgroup-run list-archive latest ""; assert_rc "list-archive abgewiesen: leeres Präfix" 64
+assert_err "Grund: Pfadpräfix" "abgewiesen: Pfadpräfix"
+nk nk-cgroup-run list-archive "" srv; assert_rc "list-archive abgewiesen: leerer Archivname" 64
+nk nk-cgroup-run list-archive latest "$(printf 'a%.0s' $(seq 1 257))"; assert_rc "list-archive abgewiesen: Präfix länger als 256" 64
+nk nk-cgroup-run list-archive "$(printf 'a%.0s' $(seq 1 129))" srv; assert_rc "list-archive abgewiesen: Archivname länger als 128" 64
+nk nk-cgroup-run list-archive latest; assert_rc "list-archive ohne Präfix abgewiesen" 64
+nk nk-cgroup-run list-archive latest srv extra; assert_rc "list-archive mit fremdem Argument abgewiesen" 64
+nk nk-cgroup-run list-archive latest srv --repair; assert_rc "list-archive mit --repair abgewiesen" 64
+[ "$(wc -l < "$NK_LOG")" = "$NK_BEFORE" ] && ok "abgewiesene list-archive starten kein borgmatic" || bad "borgmatic lief trotz Abweisung: $(tail -n 2 "$NK_LOG")"
+nk nk-cgroup-executor list-archive latest srv
+assert_rc "list-archive über den Executor abgewiesen" 64
+run_helper_env COCKPIT_BORG_ACTION_CGROUP_FILE="$WORK/nk-cgroup-run" COCKPIT_BORG_ACTION_NOTKOPIE_DIR="$WORK/nk-leer" \
+  COCKPIT_BORG_ACTION_LOCK_WAIT_SEC=1 -- notkopie list-archive latest srv
+assert_rc "list-archive ohne Schlüssel abgewiesen" 67
+[ "$(wc -l < "$NK_LOG")" = "$NK_BEFORE" ] && ok "ohne Herkunft/Schlüssel kein borgmatic" || bad "borgmatic lief ohne Herkunft/Schlüssel"
 
 echo "== notkopie: nur das Notkopie-Ziel, nie löschen =="
 NK_TOTAL="$(wc -l < "$NK_LOG")"

@@ -16,6 +16,7 @@
 #                                  Lauf der allgemeinen Tür — siehe
 #                                  "Backup-Quellen ergänzen" unten.
 #   cockpit-borg-action notkopie key|trust <typ> <base64>|init|create|stop|status|list|check|probe
+#                                  |list-archive <archiv|latest> <pfadpraefix>
 #                                  zweites, nur anfügendes Repo auf der Box (Notkopie,
 #                                  Jochen 15.12.2026, Karte t_ca88f6db), ebenso nur aus
 #                                  einem Lauf der allgemeinen Tür — siehe "Notkopie" unten.
@@ -206,6 +207,7 @@ cockpit-borg-action — Borg-Betrieb auf diesem Host.
            (Quellen weg) brauchen Jochens Freigabe.
 
   notkopie key|trust <typ> <base64>|init|create|stop|status|list|check|probe
+           |list-archive <archiv|latest> <pfadpraefix>
            Notkopie: ein zweites, nur anfügendes borg-Repo auf der Box mit
            eigenem SSH-Schlüssel (/etc/cockpit-notkopie) und eigenem
            Repo-Schlüssel (repokey-blake2), gleiche Quellen und DB-Hooks wie
@@ -215,7 +217,10 @@ cockpit-borg-action — Borg-Betrieb auf diesem Host.
            ecdsa-sha2-nistp256); init: Repo anlegen (--append-only); create:
            Sicherung in eigener Unit starten; stop: nur diese Unit stoppen;
            status/list/check/probe lesend (probe: eine Datei aus dem jüngsten
-           Archiv gegen die Live-Datei). Nie prune, compact, delete, repair.
+           Archiv gegen die Live-Datei); list-archive lesend: Einträge unter
+           einem Pfadpräfix zählen (archiv=, praefix=, eintraege=,
+           sha256sums=ja|nein, groesse_bytes=), nichts extrahieren.
+           Nie prune, compact, delete, repair.
 
   nacht    Das Nachtbackup (nur als ExecStart von borgmatic.service): Lab0
            per rinfo prüfen (2 Versuche), dann wie bisher create check nach
@@ -1780,7 +1785,7 @@ sources_restore() {
 #     extract --archive latest → `borg extract <notkopie>::<jüngstes> <pfad>`;
 #     BORG_RSH ist in jedem Aufruf der ssh_command unten.
 #   * Die Unterverben sind die ganze Fläche: key, trust, init, create (ändernd),
-#     stop (Rückweg), status, list, check, probe (lesend). Kein prune, compact,
+#     stop (Rückweg), status, list, check, probe, list-archive (lesend). Kein prune, compact,
 #     delete, rdelete, recreate, `borg key change`, kein --repair:
 #     notkopie_borgmatic nimmt nur die Aktionen unten und nie --repair.
 #   * create läuft wie check/repair als eigene, abgelöste Unit
@@ -2168,6 +2173,78 @@ notkopie_probe() { # Wiederherstellungsprobe: eine feste Datei aus dem jüngsten
   return 1
 }
 
+# list-archive: zählt die Einträge unter einem Pfadpräfix eines Archivs, ohne
+# zu extrahieren (Karte t_f88eb0a0). Ausgabe nur feste Schlüssel=Wert-Zeilen,
+# nie Rohtext von borg: borgmatic 1.8.3 schreibt auch bei --verbosity 0 eine
+# Kopfzeile („… Listing archive …“) und borgs Warnungen auf stdout (gemessen
+# 28.12.2026, borg als Attrappe). Jede Zeile, die zählt, beginnt darum mit einer
+# festen Marke; awk zählt im Strom (nichts Großes im Speicher, liest bis zum
+# Ende — kein SIGPIPE unter pipefail). `latest` löst rlist --last 1 auf
+# (borgmatic: nur die Archive dieses Hosts, {hostname}-*). borg gibt {path}
+# ungeschützt aus: ein Name mit Zeilenumbruch könnte eine Zeile mit der Marke
+# vortäuschen (gemessen mit borg 1.2.8). Darum endet jeder Eintrag mit TAB + //,
+# das in keinem borg-Pfad vorkommt (kein leerer Pfadteil): eine Zeile mit der
+# Marke, aber ohne dieses Ende, ist ein zerbrochener Eintrag — er zählt einmal,
+# seine Folgezeilen bis zum Ende zählen nie.
+readonly NOTKOPIE_LIST_MARK="cockpit-nk"
+readonly NOTKOPIE_PREFIX_MAX=256
+
+notkopie_archive_ok() { # Archivname: [A-Za-z0-9._:-]+ (nicht mit - beginnend, ≤ 128) oder latest
+  [ "$1" = latest ] && return 0
+  [ "${#1}" -le 128 ] && [[ "$1" =~ ^[A-Za-z0-9._:][A-Za-z0-9._:-]*$ ]]
+}
+
+notkopie_prefix_norm() { # Pfadpräfix prüfen; auf stdout die Archivform (ohne / vorn und hinten)
+  local p="$1"
+  [ "${#p}" -le "$NOTKOPIE_PREFIX_MAX" ] || return 1
+  [[ "$p" =~ ^/?[A-Za-z0-9_.][A-Za-z0-9._-]*(/[A-Za-z0-9_.][A-Za-z0-9._-]*)*/?$ ]] || return 1
+  p="${p#/}"; p="${p%/}"
+  case "/$p/" in */./*|*/../*) return 1 ;; esac
+  printf '%s' "$p"
+}
+
+notkopie_list_archive() { # notkopie_list_archive <archiv|latest> <pfadpraefix> — lesend
+  local archive="$1" given="$2" prefix name counts n sums size rc=0
+  local tab=$'\t'
+  notkopie_archive_ok "$archive" \
+    || die "abgewiesen: Archivname nur [A-Za-z0-9._:-]+ (höchstens 128 Zeichen) oder latest — nichts ausgeführt." 64
+  prefix="$(notkopie_prefix_norm "$given")" \
+    || die "abgewiesen: Pfadpräfix nur [A-Za-z0-9._-] je Teil, getrennt durch /, ohne . und .., nicht leer, höchstens $NOTKOPIE_PREFIX_MAX Zeichen — nichts ausgeführt." 64
+  notkopie_need
+  notkopie_lock
+  name="$archive"
+  if [ "$archive" = latest ]; then
+    name="$(notkopie_borgmatic rlist --last 1 --format "$NOTKOPIE_LIST_MARK{TAB}{archive}{NL}" --verbosity 0 2>/dev/null \
+      | awk -v m="$NOTKOPIE_LIST_MARK$tab" 'index($0, m) == 1 { n = substr($0, length(m) + 1) } END { print n }')" || rc=$?
+    [ "$rc" -eq 0 ] || { printf 'notkopie list-archive: rlist fehlgeschlagen (rc=%s) — Box, Schlüssel oder Repo prüfen (notkopie status).\n' "$rc" >&2; return "$rc"; }
+    { [ "$name" != latest ] && notkopie_archive_ok "$name"; } \
+      || die "notkopie list-archive: kein jüngstes Archiv im Notkopie-Repo gefunden." 1
+  fi
+  counts="$(notkopie_borgmatic list --archive "$name" --path "$prefix" \
+      --format "$NOTKOPIE_LIST_MARK{TAB}{type}{TAB}{size}{TAB}{path}{TAB}//{NL}" --verbosity 0 2>/dev/null \
+    | awk -v m="$NOTKOPIE_LIST_MARK$tab" -v sums="$prefix/SHA256SUMS" '
+        broken { if ($0 ~ /\t\/\/$/) broken = 0; next }
+        index($0, m) == 1 {
+          split(substr($0, length(m) + 1), f, "\t")
+          n++
+          if (f[1] == "-") { if (f[2] ~ /^[0-9]+$/) total += f[2]; else unknown = 1 }
+          if ($0 !~ /\t\/\/$/) { broken = 1; next }
+          path = substr($0, length(m) + length(f[1]) + length(f[2]) + 3)
+          if (substr(path, 1, length(path) - 3) == sums) found = 1
+        }
+        END { printf "%.0f %s %s\n", n, (found ? "ja" : "nein"), (unknown ? "unbekannt" : sprintf("%.0f", total)) }')" || rc=$?
+  if [ "$rc" -ne 0 ]; then
+    printf 'notkopie list-archive: list fehlgeschlagen (rc=%s) — Archiv %s fehlt oder Box/Repo nicht erreichbar.\n' "$rc" "$name" >&2
+    return "$rc"
+  fi
+  read -r n sums size <<<"$counts"
+  printf 'archiv=%s\n' "$name"
+  printf 'praefix=%s\n' "$given"
+  printf 'eintraege=%s\n' "$n"
+  printf 'sha256sums=%s\n' "$sums"
+  printf 'groesse_bytes=%s\n' "$size"
+}
+
 # ---------------------------------------------------------------------------
 # Ausweichziel Box im Nachtbackup (nacht, ausweichprobe) — Karte t_c0f49629
 # ---------------------------------------------------------------------------
@@ -2443,6 +2520,10 @@ case "$1" in
       trust)
         [ "$#" -eq 4 ] || { usage >&2; exit 64; }
         notkopie_trust "$3" "$4"
+        ;;
+      list-archive)
+        [ "$#" -eq 4 ] || { usage >&2; exit 64; }
+        notkopie_list_archive "$3" "$4"
         ;;
       *) usage >&2; die "unbekanntes notkopie-Verb: ${2:-}" 64 ;;
     esac
