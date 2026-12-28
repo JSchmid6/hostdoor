@@ -1166,6 +1166,17 @@ describe("syntax test, plan preview and plan review (card t_24e34c29)", () => {
     expect(refused.json().message).toContain("switched off on this instance (COCKPIT_PLAN_REVIEW)");
   });
 
+  // H8 (t_913be6c4): switched off, the scheduler tick does not look for waiting plan reviews.
+  it("switched off: the scheduler tick leaves plan reviews alone", async () => {
+    const flow = await setup({ plan: "", doorkeeper: "VERDICT: pass", intent: intentWith(hostRun, "Keep the host's packages current"), ownedByAutomation: true });
+    const job = await flow.submit();
+    const expired = { round: 1, maxRounds: 2, breakerKey: "operation:t_left", expiresAt: new Date(Date.now() - 1000).toISOString() };
+    flow.inspect.updateJob(job.id, { status: "blocked_plan_review", output: { ...job.output, planReview: expired } });
+    flow.app.expireDuePlanReviews!();
+    expect(flow.inspect.getJob(job.id)?.status).toBe("blocked_plan_review");
+    expect(audits(flow, "hermes.host_run.plan_review_expired")).toHaveLength(0);
+  });
+
   it("switched on: the 803d78f3 manifest stops before any model with step, line and message, outside the breaker", async () => {
     const flow = await setup({ plan: "", doorkeeper: "VERDICT: pass", intent: intentWith(manifest803), ownedByAutomation: true, planReview: true });
     const job = await flow.submit();
@@ -1293,6 +1304,26 @@ describe("syntax test, plan preview and plan review (card t_24e34c29)", () => {
       expect(flow.inspect.getJob(fresh.id)?.status).toBe("blocked_plan_review");
       expect(flow.doorkeeperPrompts).toHaveLength(0);
       expect(flow.executorCalls.filter((call) => call.payload.action === "host.run")).toHaveLength(0);
+    });
+
+    // H5 (t_913be6c4): after passt only the manifest that was voted on continues.
+    it("passt continues only with the manifest that was voted on; a differing or missing hash stops before the doorkeeper", async () => {
+      const flow = await planned();
+      for (const [operation, hash] of [["t_drift", "0".repeat(64)], ["t_nohash", undefined]] as const) {
+        const waiting = await flow.submit(202, { operation, planReview: true });
+        expect(waiting.output?.planReview).toMatchObject({ manifestHash: expect.stringMatching(/^[0-9a-f]{64}$/) });
+        const stored = flow.inspect.getJob(waiting.id)!;
+        const { manifestHash: _voted, ...rest } = stored.output?.planReview as Record<string, unknown>;
+        flow.inspect.updateJob(waiting.id, { status: stored.status, output: { ...stored.output, planReview: hash ? { ...rest, manifestHash: hash } : rest } });
+        expect((await answer(flow, waiting.id, { antwort: "passt" })).statusCode).toBe(202);
+        const job = await flow.settled(waiting.id);
+        expect(job.status).toBe("blocked_prerequisite");
+        expect((job.output?.explanation as { reason: string }).reason).toContain("not the one the plan review was answered for");
+      }
+      expect(flow.doorkeeperPrompts).toHaveLength(0);
+      expect(flow.executorCalls.filter((call) => call.payload.action === "host.run")).toHaveLength(0);
+      const mismatches = audits(flow, "hermes.host_run.plan_review_mismatch");
+      expect(mismatches.map((audit) => audit.details.votedManifestHash).sort()).toEqual(["0".repeat(64), null]);
     });
 
     it("refuses a plan review without operation, of another type, or for a planner's plan", async () => {
