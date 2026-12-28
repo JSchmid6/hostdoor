@@ -29,6 +29,8 @@
 # Helper modules by pattern (card t_51bf42a2): every non-executable deploy/helpers/*.mjs
 # of the new commit is installed (a module only B brings included, an executable .mjs
 # not), and a rollback removes the new ones and restores the old bytes.
+# The plan-review drop-in (card t_b1d32bef): zz-plan-review.conf lands in the API's
+# drop-in directory and goes away again on a rollback when it was absent.
 #
 # Everything lives below one fresh mktemp directory under /tmp; the harness
 # refuses to run otherwise. Call as root (install -o root):
@@ -199,6 +201,10 @@ fresh_host() { # fresh_host [ohne-runtime] — half the targets with old bytes, 
     if [ $((i % 2)) = 0 ]; then mkdir -p "$(dirname "$FIX/root$target")"; echo "ALT $target" > "$FIX/root$target"; fi
     i=$((i + 1))
   done < <(targets)
+  # Drop-ins whose rollback case is "it was not there before": absent by name, not by
+  # their position in the table (a new table line shifts the alternation above).
+  rm -f "$FIX/root/etc/systemd/system/borgmatic.service.d/cockpit-borg-lock.conf" \
+    "$FIX/root/etc/systemd/system/wireguard-ops-cockpit-api.service.d/zz-plan-review.conf"
   # One helper module the host has (old bytes); the others are new to it.
   mkdir -p "$FIX/root/usr/local/lib/wireguard-ops-cockpit"
   echo "ALT cockpit-state-steps.mjs" > "$FIX/root/usr/local/lib/wireguard-ops-cockpit/cockpit-state-steps.mjs"
@@ -252,6 +258,7 @@ check "Runner: Neustart und self-update.env nennen den Runner" 'grep -q "^system
 # uns: hier wird nur die eigene Datei geschrieben.
 check "R2: Drop-in borgmatic.service.d/cockpit-borg-lock.conf installiert" '[ "$(cat "$FIX/root/etc/systemd/system/borgmatic.service.d/cockpit-borg-lock.conf")" = "B deploy/systemd/borgmatic-cockpit-borg-lock.conf" ]'
 check "R2: fremdes Drop-in unberührt" '[ "$(cat "$FIX/root/etc/systemd/system/borgmatic.service.d/nach-gitlab-backup.conf")" = "FREMD nach-gitlab-backup.conf" ]'
+check "Plan-Vorschau: API-Drop-in zz-plan-review.conf installiert (0644)" '[ "$(cat "$FIX/root/etc/systemd/system/wireguard-ops-cockpit-api.service.d/zz-plan-review.conf")" = "B deploy/systemd/wireguard-ops-cockpit-api-plan-review.conf" ] && [ "$(stat -c %a "$FIX/root/etc/systemd/system/wireguard-ops-cockpit-api.service.d/zz-plan-review.conf")" = 644 ]'
 check "R2: Drop-in lässt das Backup auf die Sperre warten" 'grep -qx "ExecStartPre=/usr/bin/flock /run/lock/cockpit-borg.lock /bin/true" "$HERE/../deploy/systemd/borgmatic-cockpit-borg-lock.conf"'
 check "Ausweichziel: zz-Drop-in, Probe-Unit und -Timer, ssh-Fristen installiert" '[ "$(cat "$FIX/root/etc/systemd/system/borgmatic.service.d/zz-cockpit-ausweichziel.conf")" = "B deploy/systemd/borgmatic-cockpit-ausweichziel.conf" ] && [ "$(cat "$FIX/root/etc/systemd/system/cockpit-borg-ausweichprobe.timer")" = "B deploy/systemd/cockpit-borg-ausweichprobe.timer" ] && [ "$(cat "$FIX/root/etc/systemd/system/cockpit-borg-ausweichprobe.service")" = "B deploy/systemd/cockpit-borg-ausweichprobe.service" ] && [ "$(cat "$FIX/root/etc/ssh/ssh_config.d/cockpit-borg-ziele.conf")" = "B deploy/ssh/cockpit-borg-ziele.conf" ]'
 check "Ausweichziel: fremde Drop-ins und ssh-Dateien unberührt" '[ "$(cat "$FIX/root/etc/systemd/system/borgmatic.service.d/nur-sichern-und-pruefen.conf")" = "FREMD nur-sichern-und-pruefen.conf" ] && [ "$(cat "$FIX/root/etc/ssh/ssh_config.d/50-cloud.conf")" = "FREMD 50-cloud.conf" ] && grep -qx "Include /etc/ssh/ssh_config.d/\*.conf" "$FIX/root/etc/ssh/ssh_config"'
@@ -272,6 +279,7 @@ check "Rückfall: kein state.json geschrieben" '[ ! -e "$FIX/root/var/lib/wiregu
 check "Rückfall: Datenordner des Dienstes bleibt 750" '[ "$(parent_mode)" = 750 ]'
 check "Rückfall: neue Module wieder weg, das vorhandene mit seinen alten Bytes" '[ ! -e "$(mod cockpit-neu.mjs)" ] && [ ! -e "$(mod cockpit-return-path.mjs)" ] && [ "$(cat "$(mod cockpit-state-steps.mjs)")" = "ALT cockpit-state-steps.mjs" ]'
 check "Rückfall: Drop-in wieder weg (lag vorher nicht da)" '[ ! -e "$FIX/root/etc/systemd/system/borgmatic.service.d/cockpit-borg-lock.conf" ]'
+check "Rückfall: Plan-Vorschau-Drop-in wieder weg (lag vorher nicht da)" '[ ! -e "$FIX/root/etc/systemd/system/wireguard-ops-cockpit-api.service.d/zz-plan-review.conf" ]'
 check "Rückfall: fremdes Drop-in unberührt" '[ "$(cat "$FIX/root/etc/systemd/system/borgmatic.service.d/nach-gitlab-backup.conf")" = "FREMD nach-gitlab-backup.conf" ]'
 check "Rückfall: Hand-Drop-in nur-sichern-und-pruefen.conf unberührt" '[ "$(cat "$FIX/root/etc/systemd/system/borgmatic.service.d/nur-sichern-und-pruefen.conf")" = "FREMD nur-sichern-und-pruefen.conf" ]'
 check "Rückfall: Aktivierungslink des Runners weg, wenn seine Unit vorher fehlte" '[ -e "$FIX/root/etc/systemd/system/wireguard-ops-cockpit-runner.service" ] || [ ! -e "$FIX/root/etc/systemd/system/multi-user.target.wants/wireguard-ops-cockpit-runner.service" ]'
