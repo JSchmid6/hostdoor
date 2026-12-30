@@ -1,0 +1,7 @@
+{
+  "_comment": "Backup-Bestände des VPS (Rolle vps). Daten für den Türsteher-Prompt (apps/api/src/backup-paths.ts, doc/setup/host-run.md „Backup-Bestände“), keine Sperre. Ändern nur per PR und Self-Update.",
+  "paths": [
+    { "path": "/var/opt/gitlab/backups", "what": "GitLab backups (gitlab-backup)" },
+    { "path": "/var/backups", "what": "local backup copies on the VPS" }
+  ]
+}

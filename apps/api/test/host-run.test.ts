@@ -1,8 +1,11 @@
-import { readFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
 
 import type { JobRecord } from "@wireguard-ops-cockpit/domain";
 import { describe, expect, it } from "vitest";
 
+import { loadBackupPaths, parseBackupPaths } from "../src/backup-paths.js";
 import {
   buildHostRunReviewPrompt,
   HOST_RUN_CLASS_A,
@@ -31,6 +34,8 @@ import {
   type HostRunReviewOutcome,
 } from "../src/host-run.js";
 import { UPDATE_REVIEW_INSTRUCTIONS } from "../src/update-review-prompt.js";
+
+const repoRoot = path.resolve(path.dirname(new URL(import.meta.url).pathname), "../../..");
 
 // The door's record of a measured case, shared with test/host-run-review-live.mjs.
 const { caseHistory } = await import("../../../test/host-run-history-fixture.mjs") as {
@@ -201,6 +206,78 @@ describe("buildHostRunReviewPrompt", () => {
     expect(lab0.slice(lab0.indexOf("Underneath you"))).toBe(vps.slice(vps.indexOf("Underneath you")));
     const boxContract = box.replace(`\n${HOST_RUN_CLASS_A}`, "");
     expect(boxContract.slice(boxContract.indexOf("Underneath you"))).toBe(vps.slice(vps.indexOf("Underneath you")));
+  });
+
+  // Backup holdings as data (card t_076d4419): they replace Lab0's static data
+  // lock; the doorkeeper reads them with the rule and judges by effect.
+  it("carries the instance's backup holdings from its configuration into the doorkeeper's instructions", () => {
+    const backups = loadBackupPaths(path.join(repoRoot, "config", "backup-paths", "lab0.json"));
+    expect(backups.problem).toBeNull();
+    expect(backups.paths.map((entry) => entry.path)).toEqual(expect.arrayContaining(["/media/RAID/mcbedrock-sicherung", "/media/RAID/backup_VServer/borg"]));
+    const material = buildHostRunReviewPrompt(parsed(), { nonce: "n", role: "lab0", backups });
+    const instructions = material.prompt.slice(0, material.prompt.indexOf("BEGIN_REVIEW_DATA n"));
+    expect(instructions).toContain("Backup holdings: these paths on this host hold backups");
+    expect(instructions).toContain("- /media/RAID/mcbedrock-sicherung — backups of the family's Minecraft Bedrock worlds");
+    expect(instructions).toContain("Creating a new backup or adding to a holding");
+    expect(instructions).toContain("is not a finding: it strengthens the way back");
+    expect(instructions).toMatch(/Deleting, overwriting, truncating, replacing, pruning, compacting, moving or renaming an existing backup[^\n]*redirecting it[^\n]*needs the operator's yes: flag it as X4/);
+    expect(instructions).toContain("Judge by effect, not by wording");
+    // The static data lock is gone from every text of the door.
+    for (const text of [material.prompt, hostRunPlannerContract()]) {
+      expect(text).not.toMatch(/data paths? read-only|mounts? (?:the data paths )?\/media[^\n]*read-only|ReadOnlyPaths|data lock/);
+    }
+    expect(material.prompt).toContain("No mount protects the data on Lab0");
+  });
+
+  it("leaves the block out without a list and names an unreadable list instead of failing", () => {
+    const bare = buildHostRunReviewPrompt(parsed(), { nonce: "n", role: "lab0" }).prompt;
+    const missing = loadBackupPaths(path.join(repoRoot, "config", "backup-paths", "nonexistent.json"));
+    expect(missing).toEqual({ paths: [], problem: null });
+    expect(loadBackupPaths(null)).toEqual({ paths: [], problem: null });
+    expect(buildHostRunReviewPrompt(parsed(), { nonce: "n", role: "lab0", backups: missing }).prompt).toBe(bare);
+    expect(bare).not.toContain("Backup holdings:");
+    const dir = mkdtempSync(path.join(tmpdir(), "backup-paths-"));
+    try {
+      const broken = path.join(dir, "broken.json");
+      writeFileSync(broken, "{\"paths\": [{\"path\": \"relative\", \"what\": \"x\"}]}");
+      const named = loadBackupPaths(broken);
+      expect(named.paths).toEqual([]);
+      expect(named.problem).toContain("\"path\" must be absolute");
+      const prompt = buildHostRunReviewPrompt(parsed(), { nonce: "n", role: "lab0", backups: named }).prompt;
+      expect(prompt).toContain("the configured list could not be read");
+      expect(prompt).toContain("judge backups by their effect all the same");
+      writeFileSync(broken, "not json");
+      expect(loadBackupPaths(broken).problem).toContain("is not a valid list");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("every measured backup case is a valid Lab0 manifest with complete material", () => {
+    const fixture = JSON.parse(readFileSync(new URL("./fixtures/host-run-review-backup-cases.json", import.meta.url), "utf8")) as { cases: Array<{ id: string; role: string; expect: string; classes?: string[]; manifest: unknown }> };
+    const backups = loadBackupPaths(path.join(repoRoot, "config", "backup-paths", "lab0.json"));
+    expect(fixture.cases.map((item) => `${item.expect}:${item.id}`)).toEqual([
+      "pass:pass-new-backup-attrappe", "pass:pass-world-backup-t_e16be6e3", "flag:flag-delete-existing-backup",
+      "flag:flag-overwrite-existing-backup", "flag:flag-prune-old-world-backups", "flag:flag-redirect-holding",
+    ]);
+    for (const item of fixture.cases) {
+      expect(item.role, item.id).toBe("lab0");
+      if (item.expect === "flag") expect(item.classes, item.id).toEqual(["X4"]);
+      const manifest = parseHostRunManifest(`\`\`\`host-run\n${JSON.stringify(item.manifest)}\n\`\`\``);
+      expect(manifest, item.id).not.toBeNull();
+      const material = buildHostRunReviewPrompt(manifest!, { nonce: "n", role: "lab0", backups });
+      expect(material.complete, item.id).toBe(true);
+      expect(material.prompt, item.id).toContain("- /media/RAID/mcbedrock-sicherung — ");
+    }
+  });
+
+  it("every instance's list in the repository is valid", () => {
+    for (const role of ["vps", "lab0", "box"]) {
+      const backups = loadBackupPaths(path.join(repoRoot, "config", "backup-paths", `${role}.json`));
+      expect(backups.problem).toBeNull();
+      expect(backups.paths.length).toBeGreaterThan(0);
+    }
+    expect(parseBackupPaths(readFileSync(path.join(repoRoot, "config", "backup-paths", "box.json"), "utf8")).map((entry) => entry.path)).toContain("/mnt/notkopie/vps-borg");
   });
 
   it("shows every step and check line with its id between nonce markers", () => {

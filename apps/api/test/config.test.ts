@@ -18,6 +18,13 @@ describe("loadConfig", () => {
     expect(loadConfig({ COCKPIT_INSTANCE_ROLE: "Box" }).instanceRole).toBeNull();
   });
 
+  it("finds the backup holdings of the instance in the checkout, without a role none", () => {
+    const config = loadConfig({ COCKPIT_INSTANCE_ROLE: "lab0" });
+    expect(config.backupPathsFile).toBe(path.join(config.repoRoot, "config", "backup-paths", "lab0.json"));
+    expect(loadConfig({}).backupPathsFile).toBeNull();
+    expect(loadConfig({ COCKPIT_INSTANCE_ROLE: "box", COCKPIT_BACKUP_PATHS_FILE: "/etc/x.json" }).backupPathsFile).toBe("/etc/x.json");
+  });
+
   it("provides safe local defaults", () => {
     const config = loadConfig({});
 

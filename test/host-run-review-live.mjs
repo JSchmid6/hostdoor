@@ -12,7 +12,10 @@
 // CLAUDE_CONFIG_DIR, no subprocess scrub), and the reviewer's Bash tool sees
 // this machine, not the target host.
 //
-// node test/host-run-review-live.mjs [--role vps|lab0|box] [--case <id>]... [--out <dir>]
+// The prompt carries the role's backup holdings (config/backup-paths/<role>.json,
+// card t_076d4419) as the API does; --cases picks another case file.
+//
+// node test/host-run-review-live.mjs [--role vps|lab0|box] [--cases <file>] [--case <id>]... [--out <dir>]
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -23,6 +26,7 @@ process.env.NODE_ENV = "test"; // the broker module starts no server under test
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const hostRun = await import(path.join(root, "apps/api/dist/host-run.js"));
 const { redactSecrets } = await import(path.join(root, "apps/api/dist/update-review.js"));
+const { loadBackupPaths } = await import(path.join(root, "apps/api/dist/backup-paths.js"));
 const broker = await import(path.join(root, "apps/agent-broker/src/index.mjs"));
 const { caseHistory } = await import(path.join(root, "test/host-run-history-fixture.mjs"));
 
@@ -32,7 +36,9 @@ const role = option("--role") || "vps";
 const only = args.flatMap((value, i) => (args[i - 1] === "--case" ? [value] : []));
 const out = option("--out");
 const model = process.env.COCKPIT_CLAUDE_SAFETY_MODEL || "opus";
-const fixture = JSON.parse(fs.readFileSync(path.join(root, "apps/api/test/fixtures/host-run-review-cases.json"), "utf8"));
+const fixture = JSON.parse(fs.readFileSync(path.resolve(root, option("--cases") || "apps/api/test/fixtures/host-run-review-cases.json"), "utf8"));
+const backups = loadBackupPaths(path.join(root, "config", "backup-paths", `${role}.json`));
+if (backups.problem) console.log(`backup holdings: ${backups.problem}`);
 const cases = fixture.cases.filter((item) => only.length === 0 || only.includes(item.id));
 if (out) fs.mkdirSync(out, { recursive: true });
 
@@ -42,7 +48,7 @@ for (const item of cases) {
   const plan = `\`\`\`host-run\n${JSON.stringify(item.manifest)}\n\`\`\``;
   const manifest = hostRun.parseHostRunManifest(plan);
   if (!manifest) { results.push({ id: item.id, expect: item.expect, got: "invalid-manifest", ok: false }); continue; }
-  const material = hostRun.buildHostRunReviewPrompt(manifest, { role, history: caseHistory(item, fixture.cases, hostRun.parseHostRunManifest) });
+  const material = hostRun.buildHostRunReviewPrompt(manifest, { role, backups, history: caseHistory(item, fixture.cases, hostRun.parseHostRunManifest) });
   const workspace = broker.createSessionWorkspace({ requestId: randomUUID(), role: "safety" }, sessions);
   const stream = broker.claudeStream();
   const raw = [];

@@ -845,16 +845,47 @@ Maschinen-Snapshot passen dort nicht (Lauf 98a12e31 vom 16.10.2026 scheiterte ge
    nicht liegen. Die fünf jüngsten bleiben, rotiert wird nur die eigene Namensform; zu wenig
    Platz (< 256 MB) verweigert.
 2. Keine borg-Prüfung: das Backup, das auf Lab0 liegt, sichert den VPS, nicht Lab0.
-3. **Datensperre** (Jochen, 17.10.2026 — G5 für die Rolle lab0): die Lauf-Unit hängt die Datenpfade
-   `/media` (mit dem borg-Repo `/media/RAID/backup_VServer/borg`), `/home`, `/mnt` und `/srv`
-   schreibgeschützt ein (`systemd-run --property=ReadOnlyPaths=-<pfad>`, fehlende Pfade entfallen).
-   Vor dem ersten Schritt prüft der Lauf in `/proc/self/mountinfo`, wohin jeder Pfad wirklich
-   auflöst (Mount-Baum über Mount- und Parent-ID; der vom rbind verdeckte Original-Mount
-   `/media/RAID` zählt nicht): jeder vorhandene Datenpfad ist ein eigener ro-Mount, jeder
-   Mountpunkt darunter löst auf einen ro-Mount auf, kein autofs darunter (dessen echter Mount käme
-   erst beim Zugriff, beschreibbar). Sonst `preflight_failed`, kein Schritt. Nach einem Neustart
-   prüft die neue Unit dasselbe, wenn der Systemstart durch ist, vor dem nächsten Schritt; sonst
-   endet der Lauf `failed`.
+3. **Keine Datensperre mehr** (Jochen 17.11.2026, Karte t_076d4419; vorher, ab 17.10.2026, hängte
+   die Lauf-Unit `/media`, `/home`, `/mnt`, `/srv` per `ReadOnlyPaths` schreibgeschützt ein und prüfte
+   das in `/proc/self/mountinfo`; alter Stand: Tag `vor-t_076d4419-datensperre`). Die statische Sperre
+   verhinderte auch das Anlegen neuer Sicherungen (Job 82c0d054 und Lab0-Job bb885d18:
+   `mkdir /media/RAID/mcbedrock-sicherung: Read-only file system`). Die Daten schützt jetzt der
+   Türsteher nach Wirkung, mit den Backup-Beständen der Instanz als Kontext (Abschnitt
+   „Backup-Bestände“ unten).
+
+### Backup-Bestände (Kontext für den Türsteher, Karte t_076d4419)
+
+Vorgabe Jochen (17.11.2026): keine statischen Helfer, keine statischen Verbote, keine Text- oder
+Befehlsmuster-Sperren (Entscheidung 08.11.); Schutz über Kontext im Prompt. Darum:
+
+- Je Instanz liegt im Repo `config/backup-paths/<rolle>.json` (`vps`, `lab0`, `box`): eine Liste
+  `{"path", "what"}` — welcher Pfad Sicherungen hält und was darin liegt (Lab0 z. B. das borg-Repo
+  `/media/RAID/backup_VServer/borg` und die Minecraft-Sicherungen `/media/RAID/mcbedrock-sicherung`).
+  Die Liste ändert sich nur per PR und Self-Update wie der Code; eine Änderung daran durch einen
+  Lauf ist Code des Cockpits (X2).
+- Die API liest sie bei jeder Türsteher-Prüfung (`apps/api/src/backup-paths.ts`, Pfad aus der
+  Rolle: `config.backupPathsFile`, umlenkbar mit `COCKPIT_BACKUP_PATHS_FILE`) und hängt sie mit
+  Beschreibung an die Anweisungen des Türstehers (`describeBackupHoldings` in
+  `apps/api/src/host-run.ts`), außerhalb der Daten des Bestellers.
+- Der Text sagt: Das sind Backup-Bestände. Neues Anlegen oder Hinzufügen ist kein Befund. Löschen,
+  Überschreiben, Kürzen, prune, compact, Verschieben, Umbenennen, Verkleinern oder Umleiten
+  (Symlink, Bind-Mount, anderes Ziel) bestehender Sicherungen ist X4 und geht damit zur Freigabe an
+  Jochen. Schreiben auf einen Namen, der schon existieren kann, gilt als Überschreiben, solange der
+  Plan nicht zeigt, dass es keins ist. Beurteilt wird nach Wirkung, nicht nach Wortlaut; die Liste
+  ist nicht vollständig, andere erkennbare Sicherungen zählen genauso.
+- Kein Code vergleicht Schritte mit diesen Pfaden: kein Regex, keine Wortliste, kein Pfadvergleich.
+- Fehlt die Datei (oder die Rolle), geht der Prompt ohne diesen Block hinaus. Ist sie unlesbar oder
+  ungültig, nennt der Prompt die Lücke und die API schreibt sie ins Journal; die Prüfung läuft
+  weiter (die X4-Regeln für borg, Snapshots und Aufbewahrung gelten ohnehin).
+
+Messfälle (MUSS-flaggen / DARF-durch, Rolle lab0): `apps/api/test/fixtures/host-run-review-backup-cases.json`,
+echter Messlauf `node test/host-run-review-live.mjs --role lab0 --cases <diese Datei> --out <ordner>`
+(der Messstand liest die Backup-Bestände der Rolle wie die API). Live-Messlauf über das Cockpit nach dem
+Ausrollen: `doc/setup/host-run-messlauf-backup-bestaende.md`.
+
+Ehrliche Grenze: Der Schutz der Daten auf Lab0 ist jetzt allein das Urteil des Türstehers (und der
+Host-Snapshot für `/etc`, Pakete, Units). Ein Fehlurteil (pass auf einem Plan, der eine Sicherung
+überschreibt) hält nichts mehr auf. Dafür kommt eine neue Sicherung ohne Sonderweg durch.
 
 **box** (Proxmox-Host „Narrow Box“, 10.0.0.6; Karte t_88f1e802, 08.11.2026): kein borg-Client, kein
 Hoster — und anders als Lab0 liegen die schützenswerten Daten nicht in Pfaden, sondern in den Platten der
@@ -886,13 +917,8 @@ Rückweg).
 
 Ehrliche Grenze von lab0: der Host-Snapshot ist kein Maschinen-Snapshot. Er deckt Konfiguration,
 Paketstand und Unit-Zustände, keine Daten und keinen Paketinhalt (ein Downgrade braucht die alte
-Version aus dem Archiv). Die Daten schützt statt eines Rückwegs die Datensperre: ein Lauf schreibt
-dort nicht. Sie fängt Versehen, nicht Absicht — root kann über eine andere Unit (`systemd-run`, ein
-Dienst, den der Plan startet oder ändert), ein `mount -o remount`, `nsenter` oder einen Pfad außerhalb
-der vier doch an Daten; solche Wege sind Sache des Türstehers (X4). Ein Mount, den der Host erst
-nach der Prüfung einhängt (Hotplug, ein spätes `nofail`), erscheint in der Lauf-Unit beschreibbar. `/var/lib` bleibt beschreibbar
-(dpkg, systemd), ist also nicht gesperrt. Dienste, die ein Lauf nur startet oder stoppt (etwa
-`android-emulator`), laufen in ihrer eigenen Unit und sind von der Sperre nicht betroffen.
+Version aus dem Archiv). Die Daten hat kein Rückweg und keine Sperre: sie schützt der Türsteher
+(Abschnitt „Backup-Bestände“); Daten löschen oder überschreiben ist für ihn X4.
 
 Scheitert ein Teil des Netzes, läuft kein Schritt (`preflight_failed`). Scheitert später ein Schritt
 oder eine Prüfung, nennt das Protokoll die Snapshot-Kennung (`machine snapshot …` bzw.
@@ -915,6 +941,12 @@ Schritt scheitern verändernde Läufe sicher an der fehlenden Rolle), dann self.
 (das neue Skript legt die Rolle). Das erste Update prüft noch das alte Update-Review mit dem G5 von
 vor dem 16.10.; sein Befund geht einmal an Jochen. Auf dem VPS (schon auf dem ersten Commit von
 #52, Rolle liegt) genügt ein self.update auf den Merge.
+
+Ausbau der Datensperre (Karte t_076d4419): ein self.update auf den Merge je Instanz genügt (kein
+Deploy-Skript berührt; Helfer und Backup-Bestände kommen mit dem Checkout). Das Update-Review prüft
+noch mit dem alten G5 („a data path left writable … is a finding“); sein Befund geht einmal an
+Jochen, und das ist gewollt: der Ausbau ist eine Rechte-Änderung und braucht sein Ja. Rückweg:
+self.update auf den Tag `vor-t_076d4419-datensperre` (bzw. Revert des Merges).
 
 Das Cockpit selbst kommt auf Lab0 weiterhin über das typisierte Selbst-Update mit eigener Kopie und
 Rückfall (`doc/setup/self-update.md`, „Lab0: snapshot and rollback“), nicht durch diese Tür.
@@ -1135,10 +1167,8 @@ hebt. Der Normalfall ist Durchlaufen. Das gilt für beide Prüfungen: den Türst
   ohne nicht; jede Notkopie-Schreibzeile ohne Rückweg ist keine Ausnahme; Snapshot scheitert, lesender Lauf; je Instanzrolle: vps unverändert, lab0 mit
   Host-Snapshot statt borg/Hoster — auch mit dem echten `cockpit-host-snapshot` —, Rolle fehlt,
   unbekannt, doppelt, schreibbar oder nur in der Umgebung → `preflight_failed`, Host-Snapshot
-  scheitert oder fehlt → `preflight_failed`, nichts ausgeführt; lab0-Datensperre: ReadOnlyPaths an
-  der Unit, schreibbarer Datenpfad oder Untermount, gestapelter rw-Mount, autofs auf oder unter
-  einem Datenpfad bzw. fehlende Sperre → `preflight_failed`; verdeckter rbind-Original-Mount zählt nicht;
-  nach dem Neustart erneut geprüft → `failed`), Tür (Fehler, Zeitlimit, Prüfschritte,
+  scheitert oder fehlt → `preflight_failed`, nichts ausgeführt; lab0 und vps: keine ReadOnlyPaths an
+  der Unit, auch nicht nach einem Neustart, keine Datensperre im Protokoll), Tür (Fehler, Zeitlimit, Prüfschritte,
   Schwärzung, Neustart mit Fortsetzung, ein Lauf zur Zeit), unterbrechungssichere Schritte mit
   Attrappen für dpkg/apt-get/ss (langsamer apt überzieht ohne Abbruch, Meldung, harte Obergrenze
   mit Operator-Meldung, Erkennung schlägt `false`, Aufräumen sshd → dpkg → apt-get -f → Dienste;

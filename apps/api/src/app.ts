@@ -20,6 +20,7 @@ import type {
 } from "@wireguard-ops-cockpit/domain";
 import { createTmuxAdapter, type TmuxAdapter } from "@wireguard-ops-cockpit/tmux-adapter";
 import { AUTH_COOKIE, clearAuthCookie, parseCookies, serializeAuthCookie } from "./auth.js";
+import { loadBackupPaths } from "./backup-paths.js";
 import { EVENT_STREAM_DEFAULTS, loadConfig, type AppConfig } from "./config.js";
 import { CockpitDatabase } from "./db.js";
 import {
@@ -2424,7 +2425,10 @@ export async function createApp(options: AppOptions = {}) {
       return { manifestHash: hostRunManifestHash(manifest), complete: false, missing: [`package: ${loaded.problem}`], focus: classifyHostRunFocus(manifest) };
     }
     const pkg = loaded?.pkg ?? null;
-    const material = buildHostRunReviewPrompt(manifest, { role: config.instanceRole ?? null, pkg, files: await readReviewedFiles(jobId, manifest), history: hostRunHistory(jobId) });
+    // Backup holdings as data for the doorkeeper (card t_076d4419); read per review, a gap is logged and named in the prompt.
+    const backups = loadBackupPaths(config.backupPathsFile);
+    if (backups.problem) console.error(`host-run ${jobId}: backup holdings: ${backups.problem}`);
+    const material = buildHostRunReviewPrompt(manifest, { role: config.instanceRole ?? null, backups, pkg, files: await readReviewedFiles(jobId, manifest), history: hostRunHistory(jobId) });
     const outcome: HostRunReviewOutcome = { manifestHash: hostRunManifestHash(manifest), complete: material.complete, missing: material.missing, focus: material.focus, reviewedFiles: material.files };
     if (!material.complete) return outcome;
     outcome.reviewPath = path.join(proposalDir, `${jobId}-host-run-review.md`);

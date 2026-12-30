@@ -1,0 +1,8 @@
+{
+  "_comment": "Backup-Bestände von Lab0 (Rolle lab0). Daten für den Türsteher-Prompt (apps/api/src/backup-paths.ts, doc/setup/host-run.md „Backup-Bestände“), keine Sperre: Neues anlegen ist unkritisch, Löschen/Überschreiben/prune/compact/Umleiten bestehender Sicherungen geht zur Freigabe. Ändern nur per PR und Self-Update.",
+  "paths": [
+    { "path": "/media/RAID/backup_VServer/borg", "what": "borg repository with the nightly backups of the VPS (all family data: Nextcloud, mail archive, GitLab, databases); its routine pruning is cockpit-borg-retention" },
+    { "path": "/media/RAID/mcbedrock-sicherung", "what": "backups of the family's Minecraft Bedrock worlds (tar archives)" },
+    { "path": "/var/lib/wireguard-ops-cockpit-host-snapshots", "what": "the door's own host snapshots (the return path of earlier runs; cockpit-host-snapshot rotates its own)" }
+  ]
+}
