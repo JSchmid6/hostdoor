@@ -40,6 +40,10 @@ export interface AppConfig {
   // der API-Unit als optionales EnvironmentFile gelesen). Sagt dem Türsteher,
   // auf welchem Host er steht; fehlt sie, gilt der strengste Text (VPS).
   instanceRole?: "vps" | "lab0" | "box" | null;
+  // Backup-Bestände der Instanz als Daten für den Türsteher (Karte t_076d4419,
+  // doc/setup/host-run.md „Backup-Bestände“): config/backup-paths/<rolle>.json
+  // im Checkout, COCKPIT_BACKUP_PATHS_FILE lenkt um. Ohne Rolle keine Liste.
+  backupPathsFile?: string | null;
   // Entscheidungskarte in "Wartet auf dich" (decision-card.ts, Karte t_b73103ef):
   // COCKPIT_DECISION_CARD=off schaltet Erklärer und Karte ab, die Startseite zeigt
   // dann die bisherige Ansicht (der Rückweg ohne neuen Build).
@@ -157,6 +161,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     nodeEnv,
     webUrl: env.COCKPIT_WEB_URL?.trim() || null,
     instanceRole: instanceRoleOf(env.COCKPIT_INSTANCE_ROLE),
+    backupPathsFile: backupPathsFileOf(env, repoRoot),
     decisionCards: (env.COCKPIT_DECISION_CARD || "on").trim().toLowerCase() !== "off",
     planReview: (env.COCKPIT_PLAN_REVIEW || "off").trim().toLowerCase() === "on",
     eventsSse: (env.COCKPIT_EVENTS_SSE || "off").trim().toLowerCase() === "on",
@@ -188,4 +193,11 @@ function telegramApprovalOf(env: NodeJS.ProcessEnv): TelegramApprovalSettings | 
 function instanceRoleOf(value: string | undefined): "vps" | "lab0" | "box" | null {
   const role = value?.trim();
   return role === "vps" || role === "lab0" || role === "box" ? role : null;
+}
+
+function backupPathsFileOf(env: NodeJS.ProcessEnv, repoRoot: string): string | null {
+  const explicit = env.COCKPIT_BACKUP_PATHS_FILE?.trim();
+  if (explicit) return explicit;
+  const role = instanceRoleOf(env.COCKPIT_INSTANCE_ROLE);
+  return role ? path.join(repoRoot, "config", "backup-paths", `${role}.json`) : null;
 }

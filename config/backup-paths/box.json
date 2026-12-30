@@ -1,0 +1,8 @@
+{
+  "_comment": "Backup-Bestände von box (Rolle box). Daten für den Türsteher-Prompt (apps/api/src/backup-paths.ts, doc/setup/host-run.md „Backup-Bestände“), keine Sperre. Ändern nur per PR und Self-Update.",
+  "paths": [
+    { "path": "/mnt/notkopie/vps-borg", "what": "append-only borg repository of the VPS on the emergency disk, fallback target of the nightly backup (doc/setup/notkopie.md, doc/setup/ausweichziel.md)" },
+    { "path": "/var/lib/vz", "what": "vzdump backups of the guests (and ISO images)" },
+    { "path": "/var/lib/wireguard-ops-cockpit-host-snapshots", "what": "the door's own host snapshots (the return path of earlier runs; cockpit-host-snapshot rotates its own)" }
+  ]
+}
