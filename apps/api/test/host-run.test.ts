@@ -11,6 +11,9 @@ import {
   HOST_RUN_CLASS_A,
   HOST_RUN_REVIEW_INSTRUCTIONS,
   classifyHostRunFocus,
+  hostRunApprovalMissing,
+  hostRunForceReason,
+  hostRunForceRun,
   hostRunHistoryFromJobs,
   hostRunManifestHash,
   hostRunPlannerContract,
@@ -30,6 +33,7 @@ import {
   reviewedInstallJob,
   reviewedRepositoryPaths,
   MAX_REVIEWED_FILES,
+  type HostRunForceContext,
   type HostRunManifest,
   type HostRunReviewOutcome,
 } from "../src/host-run.js";
@@ -980,5 +984,112 @@ describe("hostRunReturnPath", () => {
 
   it("a status with a finding (the target's repository unreachable) is never fresh, also on box", () => {
     expect(hostRunReturnPath(view("2026-12-16T06:00:00Z", "Messung mit Befund: exit 2", "box"), NOW).fresh).toBe(false);
+  });
+});
+
+// Vorrang-Lauf (Karte t_2f6931f2, doc/setup/host-run.md 3b).
+describe("priority run (force)", () => {
+  const HUNG = "beb2bcd3-9215-42e3-8fc0-4140cefa7cb7";
+  const withForce = (force: unknown) => ({ ...aptManifest, force });
+  const context = (active = true): HostRunForceContext => ({
+    readAt: "2026-12-31T09:00:00.000Z", reason: "hängt", stops: HUNG, note: active ? null : "no host run is active",
+    active: active ? [hostRunForceRun(HUNG, "Minecraft sauber stoppen", parseHostRunStatus(JSON.stringify({
+      ok: true, logTail: "== 2026-12-30T13:08:05.000Z step 1/1: stop minecraft\nWaiting for the server to stop...", log: { path: `/var/lib/wireguard-ops-cockpit/host-runs/${HUNG}/output.log`, chars: 99 },
+      state: { phase: "running", status: "running", name: "minecraft stop", startedAt: "2026-12-30T13:08:00.000Z", steps: [{ index: 1, name: "stop minecraft", status: "running", startedAt: "2026-12-30T13:08:05.000Z", uninterruptible: true }], attention: { level: "operator", message: "still runs after 6 h", since: "2026-12-30T19:08:05.000Z" } },
+    })))] : [],
+  });
+  const forceOutcome = (manifest: HostRunManifest, answer: string, extra: Partial<HostRunReviewOutcome> = {}): HostRunReviewOutcome => {
+    const material = buildHostRunReviewPrompt(manifest, { force: context() });
+    return { manifestHash: hostRunManifestHash(manifest), complete: material.complete, missing: material.missing, focus: material.focus, answer: verifyHostRunFindings(parseHostRunReviewAnswer(answer), manifest), ...extra };
+  };
+
+  it("parses the field into the signed form and leaves manifests without it hashing as before", () => {
+    const manifest = parsed(withForce({ reason: "  beb2bcd3 hängt  ", stops: HUNG }));
+    expect(manifest.force).toEqual({ reason: "beb2bcd3 hängt", stops: HUNG });
+    expect(parsed(withForce({ reason: "only the reason" })).force).toEqual({ reason: "only the reason" });
+    const plain = parsed();
+    expect("force" in plain).toBe(false);
+    expect(hostRunManifestHash(manifest)).not.toBe(hostRunManifestHash(plain));
+  });
+
+  it("refuses a malformed field, naming it", () => {
+    for (const [force, message] of [
+      [null, "force must be an object"], ["now", "force must be an object"], [{}, "field reason"], [{ reason: " " }, "field reason"],
+      [{ reason: "x".repeat(501) }, "longer than 500"], [{ reason: "x", unit: "ssh" }, "fields not in the contract: unit"],
+      [{ reason: "x", stops: "beb2bcd3" }, "field stops"], [{ reason: "x", stops: `../${HUNG}` }, "field stops"], [{ reason: "x", stops: `${HUNG};reboot` }, "field stops"],
+      [{ reason: "x", stops: `${HUNG} ` }, "field stops"], [{ reason: "x", stops: HUNG.toUpperCase() }, "field stops"], [{ reason: "x", stops: `cockpit-host-run-${HUNG}` }, "field stops"],
+    ] as Array<[unknown, string]>) {
+      expect(() => parsed(withForce(force))).toThrow(message);
+    }
+  });
+
+  // Zweitprüfung PR #158, B1: ending another run changes the system, so stops
+  // needs a mutating run (net before, repair after), as in the root helper.
+  it("refuses stops in a read-only run; force without stops stays possible read-only", () => {
+    expect(() => parsed({ ...aptManifest, mutates: false, force: { reason: "x", stops: HUNG } })).toThrow("field stops ends another run and changes the system; mutates cannot be false");
+    expect(parsed({ ...aptManifest, mutates: false, force: { reason: "x" } })).toMatchObject({ mutates: false, force: { reason: "x" } });
+    // What the doorkeeper reads about a stops run is then true: the net comes first, the helper repairs.
+    const manifest = parsed(withForce({ reason: "x", stops: HUNG }));
+    const prompt = buildHostRunReviewPrompt(manifest, { force: context() }).prompt;
+    expect(prompt).toContain("Changes the system (mutates): yes");
+    expect(prompt).toContain("A plan with stops always changes the system (mutates true), so the instance's net is taken before that stop");
+  });
+
+  it("always goes to the operator: pass, finding and safety stop; an incomplete review stays a stop for James", () => {
+    const manifest = parsed(withForce({ reason: "beb2bcd3 hängt", stops: HUNG }));
+    const passed = hostRunPolicy(manifest, forceOutcome(manifest, "VERDICT: pass"));
+    expect(passed).toMatchObject({ status: "blocked_user_approval", allowed: false, zone: "red" });
+    expect(passed.reason).toContain(`priority run (force, it first ends the run of job ${HUNG})`);
+    expect(passed.evidence).toContain(`priority run (force): beb2bcd3 hängt; stops ${HUNG}`);
+    expect(passed.neededToContinue[0]).toContain("forceContext");
+    const flagged = hostRunPolicy(manifest, forceOutcome(manifest, ["VERDICT: flag", "FINDING: x", "CLASS: X3", "WHERE: S2:L1", "CODE: apt-get update", "PATH: the package lists come from the configured mirrors; a changed mirror would install packages nobody reviewed", "SEVERITY: low"].join("\n")));
+    expect(flagged.status).toBe("blocked_user_approval");
+    expect(flagged.reason).toContain("priority run (force");
+    expect(hostRunPolicy(manifest, forceOutcome(manifest, "VERDICT: pass", { safetyStops: 1 })).reason).toContain("priority run (force");
+    expect(hostRunPolicy(manifest, { ...forceOutcome(manifest, "VERDICT: pass"), complete: false, missing: ["too large"] }).status).toBe("blocked_prerequisite");
+    // Without force nothing changes (regression).
+    const plain = parsed();
+    expect(hostRunPolicy(plain, outcome(plain, "VERDICT: pass")).status).toBe("ready");
+  });
+
+  it("shows the doorkeeper the force field and the active run as data; without that context the material is incomplete", () => {
+    const manifest = parsed(withForce({ reason: "beb2bcd3 hängt", stops: HUNG }));
+    const material = buildHostRunReviewPrompt(manifest, { force: context(), nonce: "n1" });
+    expect(material.complete).toBe(true);
+    expect(material.prompt).toContain(`Priority run (force): yes — reason: beb2bcd3 hängt; first ends the run of job ${HUNG}`);
+    expect(material.prompt).toContain(`systemctl stop cockpit-host-run-${HUNG}`);
+    expect(material.prompt).toContain(`current step: 1 "stop minecraft" since 2026-12-30T13:08:05.000Z (uninterruptible`);
+    expect(material.prompt).toContain("last line: Waiting for the server to stop...");
+    expect(material.prompt.indexOf("## Active host runs")).toBeLessThan(material.prompt.lastIndexOf("END_REVIEW_DATA n1"));
+    expect(buildHostRunReviewPrompt(manifest, { force: context(false) }).prompt).toContain("(no active host run: no host run is active)");
+    expect(buildHostRunReviewPrompt(manifest)).toMatchObject({ complete: false, missing: ["the force context (the active host runs) was not read"] });
+    // A plain manifest gets no such section, whatever is passed.
+    expect(buildHostRunReviewPrompt(parsed(), { force: context() }).prompt).not.toContain("## Active host runs");
+  });
+
+  it("parses the documented Lab0 example (doc/setup/host-run.md 3b)", () => {
+    const doc = readFileSync(path.join(repoRoot, "doc/setup/host-run.md"), "utf8");
+    const fence = doc.slice(doc.indexOf("**Beispiel (Lab0")).match(/```host-run\n([\s\S]*?)```/)?.[1];
+    const example = parseHostRunManifest("```host-run\n" + fence + "```")!;
+    expect(example.force).toMatchObject({ stops: HUNG });
+    expect(example).toMatchObject({ mutates: true, risk: ["contained"] });
+  });
+
+  // The last check in runHostRun (Zweitprüfung PR #158, M4): risk bolt and force
+  // start only with operatorApproved, whatever the envelope says otherwise.
+  it("lets runHostRun start a force or risky run only with the operator's approval", () => {
+    const force = parsed(withForce({ reason: "x", stops: HUNG }));
+    expect(hostRunApprovalMissing(force, {})).toBe("the host run is a priority run (force) and runs only with the operator's approval");
+    expect(hostRunApprovalMissing(force, { operatorApproved: false })).toContain("priority run (force)");
+    expect(hostRunApprovalMissing(force, { operatorApproved: true })).toBeNull();
+    const risky = parsed({ ...aptManifest, risk: ["exposure"] });
+    expect(hostRunApprovalMissing(risky, {})).toBe("the host run declares risk exposure and runs only with the operator's approval");
+    expect(hostRunApprovalMissing(risky, { operatorApproved: true })).toBeNull();
+    expect(hostRunApprovalMissing(parsed(), {})).toBeNull();
+  });
+
+  it("names the force run in the policy text only when it is one", () => {
+    expect(hostRunForceReason(parsed())).toBe("");
+    expect(hostRunForceReason(parsed(withForce({ reason: "x" })))).toContain("always needs the operator's approval");
   });
 });

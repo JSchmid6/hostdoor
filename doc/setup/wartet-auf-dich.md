@@ -13,7 +13,7 @@ und mindestens 52 px hoch.
 
 | Karte | Quelle | Freigeben | Ablehnen |
 |---|---|---|---|
-| Änderung von James | `hermes-change`-Job in `blocked_user_approval` (Türsteher-Befund — auch Backups löschen oder eine Aufbewahrung unter der Untergrenze als X4 —, Risiko-Riegel, Update-Prüfer-Stopp, Plan-Policy) | `POST /api/hermes/jobs/:id/approval` | derselbe Weg mit `rejected` |
+| Änderung von James | `hermes-change`-Job in `blocked_user_approval` (Türsteher-Befund — auch Backups löschen oder eine Aufbewahrung unter der Untergrenze als X4 —, Risiko-Riegel, Vorrang-Lauf `force`, Update-Prüfer-Stopp, Plan-Policy) | `POST /api/hermes/jobs/:id/approval` | derselbe Weg mit `rejected` |
 | Notfall-Durchlass | `hermes-change`-Job am offenen Circuit Breaker (`output.breaker`, noch ohne Plan): der Grund nennt die zählenden Jobs und wann der Breaker schließt; Frist = `breaker.approvalExpiresAt` | derselbe Weg: genau dieser Job wird geplant und geprüft wie jeder andere, nur der Breaker entfällt (Audit `hermes.change.breaker_override`) | derselbe Weg mit `rejected` |
 | Freigabe | offener Eintrag in `approvals` (Runbook- und Agentenpläne) | `POST /api/approvals/:id/decision` | derselbe Weg mit `rejected` |
 | Aufräum-Dienst | Lab0-Dienst `angehalten` nach einer Anomalie (Archive fehlen, die er nicht selbst entfernt hat), solange er für genau diese Anomalie keine Freigabe trägt (nach `freigeben` bleibt er bis zum Ende seines Laufs `angehalten`) | `POST /api/borg/retention/resume` (Grund ≥ 10 Zeichen, wie bisher) | `POST /api/inbox/retention/:anomalyId/keep`: der Dienst bleibt angehalten, die Karte verschwindet, ein Audit hält den Grund fest |
@@ -37,6 +37,12 @@ ihn). Der Dialog zeigt alles, was vorher direkt auf der Karte stand, und mehr:
 - **die Zeiten**: angelegt, Frist als Uhrzeit und Countdown bis zum Ablauf des Envelopes
   (`envelope.expiresAt`, Vorgabe `COCKPIT_APPROVAL_TTL_MINUTES=30`) bzw. der Freigabe,
 - **die Kennung** (Job-, Freigabe- oder Anomalie-Id),
+- **bei einem Vorrang-Lauf** (`force`, `doc/setup/host-run.md` 3b, seit 31.12.2026): der Grund
+  des Bestellers, welchen Job er zuerst beendet (`stops`), und je Lauf, der beim Bestellen aktiv war,
+  die Rohdaten aus dem Status des Helfers (`output.forceContext` → Karte `force`): Phase, seit wann,
+  aktueller Schritt und seit wann, `attention`-Meldung, Länge des Protokolls, letzte `== `-Zeile und
+  letzte Zeile. Ohne Entscheidungskarte steht der Block oben im Dialog, mit ihr direkt unter ihr. Kein
+  Schwellwert sagt „hängt“; Jochen liest selbst. Der Erklärer bekommt denselben Block als Daten.
 - **Freigeben** und **Ablehnen**, beide erst mit einem Grund bedienbar.
 
 **Der Grund ist Pflicht** — nicht nur in der Oberfläche: `POST /api/hermes/jobs/:id/approval` und
@@ -83,7 +89,7 @@ Karte den Satz „Was“ statt des ersten Satzes der Absicht.
 (System-Prompt `DECISION_CARD_INSTRUCTIONS` mit drei Beispielen; die Schwere schreibt er nicht selbst, die Karte setzt sie aus den Daten) über dieselbe abgeschottete
 Prüfrolle `safety` des Agent-Brokers (Claude Opus). Er liest den gespeicherten Job: Rolle der Instanz,
 erklärte Wirkung und Risiko des Manifests, den Grund des Stopps, die belegten Befunde, die Absicht und
-den geprüften Plan. Der Text des Auftraggebers geht nur als Daten hinein, jede Zeile hinter „| “ und
+den geprüften Plan, bei einem Vorrang-Lauf auch den Zustand der aktiven Läufe (`forceContext`). Der Text des Auftraggebers geht nur als Daten hinein, jede Zeile hinter „| “ und
 zwischen Markern mit Nonce. Er läuft im Hintergrund, sobald ein Job in `blocked_user_approval` endet,
 und für Jobs, die schon ohne Karte warten, beim nächsten `GET /api/inbox`. Höchstens drei Versuche je
 Job, zehn Minuten auseinander. Die Antwort des Jobs und `operatorLink` warten nicht auf ihn. Er kostet

@@ -67,6 +67,7 @@ interface Manifest {
   steps: Array<{ name: string; run?: string; reboot?: boolean; timeoutSeconds?: number; uninterruptible?: boolean }>;
   checks: Array<{ name: string; run: string; timeoutSeconds: number }>;
   rollback: string[]; risk: string[];
+  force?: Record<string, unknown>;
 }
 
 function manifest(partial: Partial<Manifest> = {}): Manifest {
@@ -158,6 +159,8 @@ beforeEach(() => {
     "    echo \"${STUB_UNIT_STATE:-inactive}\";;",
     "  *) if [ -e \"$STUB_DIR/down-$2\" ]; then echo inactive; exit 3; else echo active; fi;; esac;;",
     "  start) echo \"systemctl start $2\" >> \"$STUB_DIR/order.log\"; rm -f \"$STUB_DIR/down-$2\";;",
+    // stop (Vorrang-Lauf, force.stops): beendet den Payload-Prozess des Laufs wie systemd die Unit.
+    "  stop) echo \"systemctl stop $2\" >> \"$STUB_DIR/order.log\"; case \"$2\" in cockpit-host-run-*) pid=$(grep -o '\"pid\": *[0-9]*' \"$STUB_DIR/runs/${2#cockpit-host-run-}/state.json\" 2>/dev/null | grep -o '[0-9]*$'); [ -n \"$pid\" ] && kill -KILL \"$pid\" 2>/dev/null;; esac; exit 0;;",
     "  is-enabled) if [ -e \"$STUB_DIR/absent-$2\" ]; then echo not-found; exit 1; else echo enabled; fi;;",
     "  list-unit-files) echo 'php8.3-fpm.service enabled enabled';;",
     "  reboot) echo reboot >> \"$STUB_DIR/reboot.log\"; exit \"${STUB_REBOOT_RC:-0}\";;",
@@ -1306,9 +1309,9 @@ describe("cockpit-host-run: end of the run unit (daemon-reexec, t_ec735bb9)", ()
     expect(second.code).toBe(75);
     expect(second.stderr).toContain("another host run is active: job-1");
     rmSync(path.join(dir, "reexec"));
-    // The refusal exits inside the start lock and leaves it for its five minutes
-    // (behaviour before this change, too); here only the answer about job-1 counts.
-    rmSync(path.join(dir, "runs", ".start.lock"), { recursive: true, force: true });
+    // Since t_2f6931f2 a refusal releases the start lock (before, it stayed for
+    // five minutes); here only the answer about job-1 counts.
+    expect(existsSync(path.join(dir, "runs", ".start.lock"))).toBe(false);
     expect(run(["start"], request(manifest(), {}, "job-2")).code).toBe(0);
   });
 });
@@ -1593,5 +1596,161 @@ describe("cockpit-host-run: package", () => {
     const out = run(["start"], packaged([{ path: "../../etc/cron.d/x", content: Buffer.from(script).toString("base64") }], m));
     expect(out.code).toBe(64);
     expect(out.stderr).toContain("invalid host-run manifest: package file path");
+  });
+});
+
+// Vorrang-Lauf (Karte t_2f6931f2, doc/setup/host-run.md 3b): ein Lauf mit force
+// startet neben einem aktiven Lauf, nur mit operatorApproved; mit stops beendet er
+// vorher genau die Unit cockpit-host-run-<uuid> des genannten Laufs.
+describe("cockpit-host-run: priority run (force)", () => {
+  const HUNG = "0b7c2a4e-1111-4222-8333-944455556666";
+  const approved = { operatorApproved: true, gatePassed: undefined };
+  const forced = (force: Record<string, unknown>, partial: Partial<Manifest> = {}) => manifest({ force: { reason: "beb2bcd3 hängt seit 30.12. 13:08", ...force }, ...partial });
+  const statePath = (jobId: string) => path.join(dir, "runs", jobId, "state.json");
+  const readRun = (jobId: string) => JSON.parse(readFileSync(statePath(jobId), "utf8"));
+  const orderLog = () => (existsSync(path.join(dir, "order.log")) ? readFileSync(path.join(dir, "order.log"), "utf8") : "");
+  const waitFor = async (what: () => boolean, ms = 20_000) => {
+    const deadline = Date.now() + ms;
+    while (!what() && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 50));
+    return what();
+  };
+  // A run that hangs in its step like beb2bcd3: detached payload, the step waits on a file.
+  const startHanging = async (jobId: string, partial: Partial<Manifest> = {}) => {
+    writeFileSync(path.join(dir, `hold-${jobId}`), "");
+    const hold = `n=0; while [ -e ${dir}/hold-${jobId} ] && [ $n -lt 1200 ]; do sleep 0.1; n=$((n+1)); done`;
+    const m = manifest({ steps: [{ name: "stop minecraft", run: hold, timeoutSeconds: 30 }], checks: [{ name: "done", run: "true", timeoutSeconds: 30 }], ...partial });
+    expect(run(["start"], request(m, {}, jobId), { STUB_SYSTEMD_RUN_DETACH: "1" }).code).toBe(0);
+    expect(await waitFor(() => existsSync(statePath(jobId)) && readRun(jobId).phase === "running" && Boolean(readRun(jobId).payload))).toBe(true);
+    return () => rmSync(path.join(dir, `hold-${jobId}`), { force: true });
+  };
+
+  it("validates the field: reason required and bounded, stops only as a job uuid, no other fields", () => {
+    for (const [force, why] of [
+      [{ reason: "" }, "force reason"], [{ reason: "x".repeat(501) }, "force reason"], [{ reason: "x", unit: "ssh.service" }, "force"],
+      [{ reason: "x", stops: `../${HUNG}` }, "force stops"], [{ reason: "x", stops: `${HUNG};reboot` }, "force stops"], [{ reason: "x", stops: `${HUNG} x` }, "force stops"],
+      [{ reason: "x", stops: "ssh" }, "force stops"], [{ reason: "x", stops: `cockpit-host-run-${HUNG}` }, "force stops"], [{ reason: "x", stops: HUNG.toUpperCase() }, "force stops"],
+      [{ reason: "x", stops: 42 }, "force stops"],
+    ] as Array<[Record<string, unknown>, string]>) {
+      const out = run(["start"], request(manifest({ force }), approved));
+      expect(out.code).toBe(64);
+      expect(out.stderr).toContain(`invalid host-run manifest: ${why}`);
+    }
+    expect(existsSync(path.join(dir, "runs", "job-1"))).toBe(false);
+    // A run never ends itself.
+    const self = run(["start"], request(forced({ stops: HUNG }), approved, HUNG));
+    expect(self.code).toBe(64);
+    expect(self.stderr).toContain("force stops names this run itself");
+    expect(orderLog()).not.toContain("systemctl stop");
+  });
+
+  it("refuses a force run without the operator's approval before any step, at the start and inside the unit", () => {
+    const out = run(["start"], request(forced({})));
+    expect(out.code).toBe(77);
+    expect(out.stderr).toContain("forced run (force) and needs the operator's approval");
+    expect(existsSync(path.join(dir, "runs", "job-1"))).toBe(false);
+    // Defense in depth: a stored request without operatorApproved opens no step in the unit either.
+    const jobDir = path.join(dir, "runs", "job-9");
+    mkdirSync(jobDir, { recursive: true });
+    writeFileSync(path.join(jobDir, "request.json"), request(forced({}), {}, "job-9"));
+    writeFileSync(path.join(jobDir, "state.json"), JSON.stringify({ version: 1, jobId: "job-9", phase: "preflight", status: "running", nextStep: 0, boots: ["boot-a"], steps: [], checks: [] }));
+    const inUnit = run(["--payload", "job-9"], "", { COCKPIT_HOST_RUN_IN_UNIT: "1" });
+    expect(inUnit.code).toBe(77);
+    expect(inUnit.stderr).toContain("forced run (force) and needs the operator's approval");
+    expect(existsSync(path.join(dir, "step-one"))).toBe(false);
+  });
+
+  it("starts beside an active run; a normal run and a second force run stay refused, and the lock is released", async () => {
+    const release = await startHanging("job-1");
+    try {
+      const normal = run(["start"], request(manifest(), {}, "job-3"));
+      expect(normal.code).toBe(75);
+      expect(normal.stderr).toContain("another host run is active: job-1");
+      // A refusal no longer leaves the start lock behind for five minutes.
+      expect(existsSync(path.join(dir, "runs", ".start.lock"))).toBe(false);
+      // The force run itself (synchronous stub): runs its steps beside job-1.
+      writeFileSync(path.join(dir, "hold-job-2"), "");
+      const holdForce = `echo one > ${dir}/step-one; n=0; while [ -e ${dir}/hold-job-2 ] && [ $n -lt 1200 ]; do sleep 0.1; n=$((n+1)); done`;
+      expect(run(["start"], request(forced({}, { steps: [{ name: "one", run: holdForce, timeoutSeconds: 30 }] }), approved, "job-2"), { STUB_SYSTEMD_RUN_DETACH: "1" }).code).toBe(0);
+      expect(await waitFor(() => existsSync(path.join(dir, "step-one")))).toBe(true);
+      expect(readRun("job-2").force).toMatchObject({ reason: "beb2bcd3 hängt seit 30.12. 13:08", stops: null, beside: ["job-1"], stop: null });
+      // Beside an active force run: neither a normal run nor a second force run.
+      const second = run(["start"], request(forced({}), approved, "job-4"));
+      expect(second.code).toBe(75);
+      expect(second.stderr).toMatch(/another host run is active: job-[12]/);
+      expect(run(["start"], request(manifest(), {}, "job-5")).code).toBe(75);
+      expect(existsSync(path.join(dir, "runs", "job-4"))).toBe(false);
+      expect(existsSync(path.join(dir, "runs", "job-5"))).toBe(false);
+      rmSync(path.join(dir, "hold-job-2"));
+      expect(await waitFor(() => readRun("job-2").phase === "finished")).toBe(true);
+      expect(readRun("job-2").status).toBe("success");
+      expect(readFileSync(path.join(dir, "runs", "job-2", "output.log"), "utf8")).toContain("== force: priority run beside job-1 (operator approved)");
+      expect(orderLog()).not.toContain("systemctl stop");
+    } finally { release(); rmSync(path.join(dir, "hold-job-2"), { force: true }); }
+  }, 40_000);
+
+  it("stops exactly cockpit-host-run-<stops>, waits for its confirmed end, reports it and repairs dpkg after a mutating run", async () => {
+    const release = await startHanging(HUNG);
+    try {
+      writeFileSync(path.join(dir, "dpkg-dirty"), "");
+      // A gap between the reads: the killed payload stays a zombie until it is reaped.
+      const out = run(["start"], request(forced({ stops: HUNG }), approved, "job-2"), { HOST_RUN_UNIT_END_GAP_MS: "100" });
+      expect(out.code).toBe(0);
+      const state = readRun("job-2");
+      expect(state.force.stop).toMatchObject({ job: HUNG, unit: `cockpit-host-run-${HUNG}`, result: "stopped", systemctl: 0 });
+      const order = orderLog();
+      expect(order).toContain(`systemctl stop cockpit-host-run-${HUNG}`);
+      expect(order.match(/systemctl stop/g)).toHaveLength(1);
+      // The repair of a failed package step runs once after the stop (dpkg --audit dirty).
+      expect(order.indexOf("dpkg --configure")).toBeGreaterThan(order.indexOf("systemctl stop"));
+      expect(state.repair).toMatchObject({ why: `the forced stop of ${HUNG}` });
+      expect(state.status).toBe("success");
+      const log = readFileSync(path.join(dir, "runs", "job-2", "output.log"), "utf8");
+      expect(log).toMatch(new RegExp(`== \\S+ force: stopped ${HUNG} — ${HUNG} ended \\(systemctl stop exit 0; confirmed by 3 reads\\)`));
+      expect(log.indexOf("force: stopped")).toBeLessThan(log.indexOf("step 1/2: one"));
+      // The stopped run ends through the ordinary status logic as failed; the door is free again.
+      expect(status(HUNG).state).toMatchObject({ phase: "finished", status: "failed" });
+      expect(run(["start"], request(manifest(), {}, "job-3")).code).toBe(0);
+    } finally { release(); }
+  }, 40_000);
+
+  // Zweitprüfung PR #158, B1: a read-only run has no net before it and repairs
+  // nothing after it, so it must never end a mutating run mid-way (dpkg).
+  it("refuses stops in a read-only run (mutates false) before anything, and the hanging mutating run keeps running", async () => {
+    const release = await startHanging(HUNG);
+    try {
+      writeFileSync(path.join(dir, "dpkg-dirty"), "");
+      const out = run(["start"], request(forced({ stops: HUNG }, { mutates: false }), approved, "job-2"), { HOST_RUN_UNIT_END_GAP_MS: "100" });
+      expect(out.code).toBe(64);
+      expect(out.stderr).toContain("invalid host-run manifest: force stops ends another run and changes the system; mutates must be true");
+      expect(existsSync(path.join(dir, "runs", "job-2"))).toBe(false);
+      const order = orderLog();
+      expect(order).not.toContain("systemctl stop");
+      expect(order).not.toContain("dpkg --configure");
+      expect(readRun(HUNG).phase).toBe("running");
+      // Inside the unit too (a stored request): no stop, no step.
+      const jobDir = path.join(dir, "runs", "job-9");
+      mkdirSync(jobDir, { recursive: true });
+      writeFileSync(path.join(jobDir, "request.json"), request(forced({ stops: HUNG }, { mutates: false }), approved, "job-9"));
+      writeFileSync(path.join(jobDir, "state.json"), JSON.stringify({ version: 1, jobId: "job-9", phase: "preflight", status: "running", nextStep: 0, boots: ["boot-a"], steps: [], checks: [] }));
+      const inUnit = run(["--payload", "job-9"], "", { COCKPIT_HOST_RUN_IN_UNIT: "1" });
+      expect(inUnit.code).toBe(64);
+      expect(orderLog()).not.toContain("systemctl stop");
+      expect(existsSync(path.join(dir, "step-one"))).toBe(false);
+      // A read-only force run without stops still starts beside the active run.
+      expect(run(["start"], request(forced({}, { mutates: false }), approved, "job-3")).code).toBe(0);
+      expect(readRun("job-3").force).toMatchObject({ stops: null, beside: [HUNG], stop: null });
+    } finally { release(); }
+  }, 40_000);
+
+  it("stops nothing for a job that is unknown or no longer active, and goes on", () => {
+    expect(run(["start"], request(forced({ stops: HUNG }), approved, "job-2")).code).toBe(0);
+    expect(readRun("job-2").force.stop).toMatchObject({ job: HUNG, result: "not_found" });
+    expect(readRun("job-2").status).toBe("success");
+    // A finished run of that id: not active, not stopped.
+    expect(run(["start"], request(manifest(), {}, HUNG)).code).toBe(0);
+    expect(run(["start"], request(forced({ stops: HUNG }), approved, "job-3")).code).toBe(0);
+    expect(readRun("job-3").force.stop).toMatchObject({ result: "not_active" });
+    expect(orderLog()).not.toContain("systemctl stop");
+    expect(readFileSync(path.join(dir, "runs", "job-3", "output.log"), "utf8")).toContain(`force: not active ${HUNG}`);
   });
 });

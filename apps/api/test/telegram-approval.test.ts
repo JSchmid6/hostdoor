@@ -421,6 +421,8 @@ describe("class A eligibility", () => {
     expect(classAEligibility(base({ ...output(), manifest: {} }), "box").eligible).toBe(false);
     expect(classAEligibility(base({ ...output(), hostRun: { ...vmRun, package: { repository: "a/b" } } }), "box").eligible).toBe(false);
     expect(classAEligibility(base({ ...output(), hostRun: { ...vmRun, risk: ["identity_or_secret"] } }), "box").eligible).toBe(false);
+    // A priority run (force, card t_2f6931f2) is the Cockpit click only.
+    expect(classAEligibility(base({ ...output(), hostRun: { ...vmRun, force: { reason: "hängt" } } }), "box").reasons).toContain("is a priority run (force)");
     expect(classAEligibility(base({ ...output(), envelope: { expiresAt: new Date(Date.now() - 1).toISOString() } }), "box").eligible).toBe(false);
     expect(classAEligibility(base({ ...output(), envelope: { expiresAt: new Date(Date.now() + 600_000).toISOString(), operatorApproved: true } }), "box").eligible).toBe(false);
     expect(classAEligibility(base(output(), "running"), "box").eligible).toBe(false);

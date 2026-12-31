@@ -463,3 +463,46 @@ describe("Handyansicht", () => {
     expect(order).toEqual(["H3.inbox-title", "P.inbox-reason", "DETAILS", "TEXTAREA", "BUTTON.inbox-button", "BUTTON.inbox-button"]);
   });
 });
+
+// Vorrang-Lauf (Karte t_2f6931f2): die Karte zeigt roh, was beim Bestellen lief.
+describe("Vorrang-Lauf", () => {
+  const force = {
+    reason: "beb2bcd3 hängt seit 30.12. 13:08", stops: "beb2bcd3-9215-42e3-8fc0-4140cefa7cb7", readAt: new Date().toISOString(), note: null,
+    active: [{ jobId: "beb2bcd3-9215-42e3-8fc0-4140cefa7cb7", intent: "Minecraft sauber stoppen", phase: "running", status: "running", startedAt: "2026-12-30T12:08:00.000Z",
+      step: "1 stop minecraft", stepSince: "2026-12-30T12:08:05.000Z", attention: "operator: still runs after 6 h", logChars: 4711,
+      lastMarker: "== 2026-12-30T12:08:05.000Z step 1/1: stop minecraft", lastLine: "Waiting for the server to stop...", error: null }],
+  };
+
+  it("shows the active run beside the decision card and in the old view", async () => {
+    for (const card of [hermesCard({ force }), { ...decisionCard(), force }]) {
+      cleanup();
+      serve([card]);
+      const user = userEvent.setup();
+      render(<Inbox />);
+      await openDetails(user);
+      const block = screen.getByTestId("inbox-force");
+      expect(block.textContent).toContain("Vorrang-Lauf: beb2bcd3 hängt seit 30.12. 13:08 — beendet zuerst Job beb2bcd3-9215-42e3-8fc0-4140cefa7cb7");
+      expect(block.textContent).toContain("Aktiv: Job beb2bcd3-9215-42e3-8fc0-4140cefa7cb7 Minecraft sauber stoppen");
+      expect(block.textContent).toContain("Schritt 1 stop minecraft");
+      expect(block.textContent).toContain("Hinweis: operator: still runs after 6 h");
+      expect(block.textContent).toContain("Protokoll: 4711 Zeichen; letzte Marke: == 2026-12-30T12:08:05.000Z step 1/1: stop minecraft");
+      expect(block.textContent).toContain("letzte Zeile: Waiting for the server to stop...");
+    }
+  });
+
+  it("says so when no run was active", async () => {
+    serve([hermesCard({ force: { ...force, stops: null, active: [], note: "no host run is active" } })]);
+    const user = userEvent.setup();
+    render(<Inbox />);
+    await openDetails(user);
+    expect(screen.getByTestId("inbox-force").textContent).toContain("Kein aktiver Lauf beim Bestellen");
+  });
+
+  it("has no force block on an ordinary card", async () => {
+    serve([hermesCard()]);
+    const user = userEvent.setup();
+    render(<Inbox />);
+    await openDetails(user);
+    expect(screen.queryByTestId("inbox-force")).toBeNull();
+  });
+});

@@ -85,7 +85,7 @@ const planWith = (...manifests: Array<{ version: string }>) => [
 // exactly as on the host ("prompt length <n> exceeds verifier limit <bound>").
 const { validateRequest } = await import("../../agent-broker/src/index.mjs") as { validateRequest: (request: unknown) => unknown };
 
-async function setup(options: { plan: string; doorkeeper: string; intent?: string; ownedByAutomation?: boolean; diensteShow?: (path: string) => Record<string, unknown>; seed?: (database: CockpitDatabase, sessionId: string) => void; hostState?: () => Record<string, unknown> | null; instanceRole?: "vps" | "lab0" | null; borgStatus?: () => Record<string, unknown>; doorkeeperWait?: Promise<void>; logTail?: string; runStatus?: string; verifier?: () => Record<string, unknown>; runnerBroker?: boolean; forgejoFetch?: ForgejoFetch; packageOwners?: string[]; explainer?: string; planReview?: boolean; borgStatusReader?: () => Promise<string>; borgStatusMaxWaitMs?: number }) {
+async function setup(options: { plan: string; doorkeeper: string; intent?: string; ownedByAutomation?: boolean; diensteShow?: (path: string) => Record<string, unknown>; seed?: (database: CockpitDatabase, sessionId: string) => void; hostState?: () => Record<string, unknown> | null; instanceRole?: "vps" | "lab0" | null; borgStatus?: () => Record<string, unknown>; doorkeeperWait?: Promise<void>; logTail?: string; runStatus?: string; verifier?: () => Record<string, unknown>; runnerBroker?: boolean; forgejoFetch?: ForgejoFetch; packageOwners?: string[]; explainer?: string; planReview?: boolean; borgStatusReader?: () => Promise<string>; borgStatusMaxWaitMs?: number; executor?: (request: Record<string, any>) => Record<string, unknown> | null; hostRunSlotPollMs?: number }) {
   const dir = mkdtempSync(path.join(tmpdir(), "host-run-flow-"));
   cleanup.push(() => rmSync(dir, { recursive: true, force: true }));
   const seed = new CockpitDatabase(path.join(dir, "cockpit.sqlite"));
@@ -103,6 +103,8 @@ async function setup(options: { plan: string; doorkeeper: string; intent?: strin
   const executorCalls = await listen(path.join(dir, "executor.sock"), (request) => {
     const expected = createHmac("sha256", BROKER_SECRET).update(JSON.stringify(request.payload)).digest("hex");
     if (request.signature !== expected) return { ok: false, error: "invalid request signature" };
+    const own = options.executor?.(request);
+    if (own) return own;
     if (request.payload.action === "host.run") return { ok: true, output: JSON.stringify({ status: "started", jobId: request.payload.envelope.jobId }) };
     if (request.payload.action === "borg.status") return options.borgStatus ? options.borgStatus() : { ok: false, error: "borg.status not available" };
     if (request.payload.action === "dienste.show") {
@@ -131,6 +133,7 @@ async function setup(options: { plan: string; doorkeeper: string; intent?: strin
     ...(options.borgStatusMaxWaitMs === undefined ? {} : { borgStatusMaxWaitMs: options.borgStatusMaxWaitMs }),
     hostRunReviewRunner: async (prompt) => { doorkeeperPrompts.push(prompt); await options.doorkeeperWait; return options.doorkeeper; },
     hostRunPollMs: 10,
+    ...(options.hostRunSlotPollMs ? { hostRunSlotPollMs: options.hostRunSlotPollMs } : {}),
   });
   cleanup.push(() => app.close());
   const login = await app.inject({ method: "POST", url: "/api/auth/login", payload: { username: "admin", password: "test-password" } });
@@ -1305,5 +1308,190 @@ describe("syntax test, plan preview and plan review (card t_24e34c29)", () => {
       expect((job.output?.explanation as { reason: string }).reason).toContain("needs the host-run manifest in the trusted intent");
       expect(flow.agentCalls).toHaveLength(0);
     });
+  });
+});
+
+// Vorrang-Lauf (Karte t_2f6931f2, doc/setup/host-run.md 3b). Anlass: Lab0-Job
+// beb2bcd3 hing seit 30.12.2026 13:08 in einem unterbrechungssicheren Schritt;
+// der Kill-Auftrag wartete hinter ihm in der Reihe (waiting_for_host). Ein
+// force-Manifest startet neben dem aktiven Lauf, immer erst nach Jochens Klick.
+describe("priority run (force)", () => {
+  const HUNG_INTENT = "Minecraft sauber stoppen";
+  type Ids = { hung?: string; finished?: string };
+  const seedHung = (ids: Ids) => (database: CockpitDatabase, sessionId: string) => {
+    const at = "2026-12-30T13:08:00.000Z";
+    ids.hung = database.createJob({ sessionId, kind: "runbook", subjectId: "hermes-change", status: "running", requiresApproval: false, output: {
+      hostRun: parseHostRunManifest("```host-run\n" + JSON.stringify({ ...hostRun, name: "minecraft stop", steps: [{ name: "stop minecraft", run: "docker compose -f /opt/stacks/minecraft/compose.yml stop" }] }) + "\n```"),
+      hostRunStartedAt: at, executionStartedAt: at, explanation: { phase: "executing", intent: HUNG_INTENT, reason: "running" },
+    } }).id;
+    ids.finished = database.createJob({ sessionId, kind: "runbook", subjectId: "hermes-change", status: "completed", requiresApproval: false, output: { explanation: { phase: "finished", intent: "old run" } } }).id;
+  };
+  const forceRun = (patch: Record<string, unknown>) => ({
+    ...hostRun, name: "minecraft stop ablösen", purpose: "end the hanging minecraft stop run and stop the container", steps: [{ name: "stop container", run: "docker stop minecraft" }],
+    force: { reason: "Job beb2bcd3 hängt seit 30.12. 13:08; der Kill-Auftrag wartet sonst in der Reihe", ...patch },
+  });
+  // The helper as a fake: a normal start beside the hanging run is refused
+  // (exit 75), a force start is taken; after the force run ran, the hanging run
+  // reports its end through the ordinary status logic.
+  function fakeHelper(ids: Ids) {
+    let stopped = false;
+    const starts: Array<Record<string, any>> = [];
+    const hungStatus = () => ({
+      ok: true,
+      logTail: stopped ? "== run ended" : "== 2026-12-30T13:08:05.000Z step 1/1: stop minecraft (limit 1800 s, uninterruptible: mutating run)\nWaiting for the server to stop...",
+      log: { path: `/var/lib/wireguard-ops-cockpit/host-runs/${ids.hung}/output.log`, chars: 4711 },
+      state: stopped
+        ? { phase: "finished", status: "failed", error: "the run unit ended without a result (time limit or crash); confirmed by 3 reads", steps: [{ index: 1, name: "stop minecraft", status: "running" }], checks: [] }
+        : {
+          phase: "running", status: "running", name: "minecraft stop", startedAt: "2026-12-30T13:08:00.000Z", updatedAt: "2026-12-30T19:08:05.000Z",
+          steps: [{ index: 1, name: "stop minecraft", status: "running", startedAt: "2026-12-30T13:08:05.000Z", uninterruptible: true }],
+          attention: { level: "operator", step: 1, name: "stop minecraft", since: "2026-12-30T13:38:05.000Z", message: "step 1 (stop minecraft) still runs after 6 h (hard cap); it is NOT ended — the operator must look at the host" },
+        },
+    });
+    const answer = (request: Record<string, any>): Record<string, unknown> | null => {
+      const { action, target } = request.payload;
+      if (action === "host.run") {
+        starts.push(request.payload);
+        if (!request.payload.manifest.force) return { ok: false, error: `host run helper exited 75: another host run is active: ${ids.hung}` };
+        return { ok: true, output: JSON.stringify({ status: "started", jobId: request.payload.envelope.jobId }) };
+      }
+      if (action !== "host.status") return null;
+      if (target === ids.hung) return { ok: true, output: JSON.stringify(hungStatus()) };
+      if (starts.some((start) => start.envelope.jobId === target)) {
+        stopped = true;
+        return { ok: true, output: JSON.stringify({ ok: true, logTail: `== force: stopped ${ids.hung}`, state: {
+          phase: "finished", status: "success", error: null, snapshot: { snapshotId: "cockpit-run-x", kind: "host" },
+          force: { reason: "r", stops: ids.hung, beside: [ids.hung], stop: { job: ids.hung, unit: `cockpit-host-run-${ids.hung}`, result: "stopped", detail: `${ids.hung} ended (systemctl stop exit 0; confirmed by 3 reads)`, endedAt: "2026-12-31T10:00:00.000Z" } },
+          steps: [{ index: 1, name: "stop container", status: "success" }], checks: [{ index: 1, name: "nothing pending", status: "passed" }],
+        } }) };
+      }
+      return { ok: false, error: `host run helper exited 66: no host run ${target}` };
+    };
+    return { starts, answer };
+  }
+  async function forced(patch: (ids: Ids) => Record<string, unknown>, doorkeeper = "VERDICT: pass\nNOTES: stops one unit") {
+    const ids: Ids = {};
+    const helper = fakeHelper(ids);
+    // The plan names the hanging job, whose id the seed creates: read lazily.
+    const options = {
+      ownedByAutomation: true, doorkeeper, instanceRole: "lab0" as const, seed: seedHung(ids), hostRunSlotPollMs: 20,
+      executor: (request: Record<string, any>) => helper.answer(request),
+      get plan() { return planWith(forceRun(patch(ids))); },
+    };
+    const flow = await setup(options);
+    return { flow, ids, helper };
+  }
+  const audits = (flow: Awaited<ReturnType<typeof setup>>, action: string) => flow.inspect.listAuditsSince(action, "2000-01-01T00:00:00.000Z", 100);
+
+  it("always waits for the operator, even on the doorkeeper's pass, and shows the hanging run to doorkeeper and card", async () => {
+    const { flow, ids } = await forced((ids) => ({ stops: ids.hung }));
+    const job = await flow.submit();
+    expect(job.status).toBe("blocked_user_approval");
+    const policy = job.output?.policy as { reason: string; evidence: string[]; zone: string };
+    expect(policy.zone).toBe("red");
+    expect(policy.reason).toContain("priority run (force");
+    expect(policy.evidence.some((line) => line.startsWith("priority run (force): Job beb2bcd3"))).toBe(true);
+    expect((job.output?.envelope as Record<string, unknown>).gatePassed).toBeUndefined();
+    expect(flow.executorCalls.some((call) => call.payload.action === "host.run")).toBe(false);
+    // forceContext: raw facts of the active run, read with the helper's own status.
+    const context = job.output?.forceContext as Record<string, any>;
+    expect(context).toMatchObject({ stops: ids.hung, reason: expect.stringContaining("beb2bcd3"), note: null });
+    expect(context.active).toHaveLength(1);
+    expect(context.active[0]).toMatchObject({
+      jobId: ids.hung, intent: HUNG_INTENT, phase: "running", status: "running", startedAt: "2026-12-30T13:08:00.000Z", logChars: 4711,
+      step: { index: 1, name: "stop minecraft", startedAt: "2026-12-30T13:08:05.000Z", uninterruptible: true },
+      attention: { level: "operator" }, lastMarker: expect.stringContaining("== 2026-12-30T13:08:05.000Z step 1/1"), lastLine: "Waiting for the server to stop...",
+    });
+    // The doorkeeper reads the force field and the hanging run as data.
+    const prompt = flow.doorkeeperPrompts[0];
+    expect(prompt).toContain("Priority run (force): yes");
+    expect(prompt).toContain("## Active host runs on this host");
+    expect(prompt).toContain(`systemctl stop cockpit-host-run-${ids.hung}`);
+    expect(prompt).toContain("Waiting for the server to stop...");
+    // The inbox card carries it as well.
+    const inbox = await flow.app.inject({ method: "GET", url: "/api/inbox", headers: { cookie: flow.cookie } });
+    const card = (inbox.json().cards as Array<Record<string, any>>).find((item) => item.jobId === job.id)!;
+    expect(card.force).toMatchObject({ stops: ids.hung, active: [{ jobId: ids.hung, phase: "running", step: "1 stop minecraft", lastLine: "Waiting for the server to stop..." }] });
+    const requested = audits(flow, "hermes.host_run.force_requested");
+    expect(requested).toHaveLength(1);
+    expect(requested[0].details).toMatchObject({ stops: ids.hung, active: [ids.hung], reason: expect.stringContaining("beb2bcd3") });
+  });
+
+  it("starts after the operator's click beside the active run, without waiting in the queue, and notes the stop on both jobs", async () => {
+    const { flow, ids, helper } = await forced((ids) => ({ stops: ids.hung }));
+    const job = await flow.submit();
+    expect(job.status).toBe("blocked_user_approval");
+    const approved = await flow.app.inject({ method: "POST", url: `/api/hermes/jobs/${job.id}/approval`, headers: { cookie: flow.cookie }, payload: { decision: "approved", reason: "beb2bcd3 hängt seit gestern, ablösen" } });
+    expect(approved.statusCode).toBe(202);
+    const done = await flow.settled(job.id);
+    expect(done.status).toBe("completed");
+    expect(helper.starts).toHaveLength(1);
+    expect(helper.starts[0].envelope).toMatchObject({ operatorApproved: true });
+    expect(helper.starts[0].manifest.force).toEqual({ reason: expect.stringContaining("beb2bcd3"), stops: ids.hung });
+    expect(helper.starts[0].envelope.manifestHash).toBe(hostRunManifestHash(helper.starts[0].manifest));
+    expect(done.output?.hostRunQueue).toBeUndefined();
+    expect(audits(flow, "hermes.host_run.queued")).toHaveLength(0);
+    expect(done.output?.hostRunForceStop).toMatchObject({ job: ids.hung, result: "stopped" });
+    expect(done.output?.forceContext).toMatchObject({ stops: ids.hung });
+    expect(audits(flow, "hermes.host_run.force_started")).toHaveLength(1);
+    const stoppedAudit = audits(flow, "hermes.host_run.force_stopped");
+    expect(stoppedAudit).toHaveLength(1);
+    expect(stoppedAudit[0]).toMatchObject({ targetId: ids.hung, details: { by: job.id, result: "stopped" } });
+    // The stopped job ends through its own status as failed and names who ended it.
+    const hung = await flow.settled(ids.hung!);
+    expect(hung.status).not.toBe("running");
+    expect(hung.output?.hostRunStoppedBy).toMatchObject({ jobId: job.id });
+  });
+
+  it("stops before review and signature when stops names no active run of this instance", async () => {
+    for (const pick of [(ids: Ids) => ids.finished, () => "0b7c2a4e-1111-4222-8333-944455556666"]) {
+      const { flow } = await forced((ids) => ({ stops: pick(ids) }));
+      const job = await flow.submit();
+      expect(job.status).toBe("blocked_prerequisite");
+      expect(String((job.output?.explanation as Record<string, unknown>)?.reason)).toContain("is not an active host run of this instance");
+      expect(flow.doorkeeperPrompts).toHaveLength(0);
+      expect(job.output?.envelope).toBeUndefined();
+      expect(flow.executorCalls.some((call) => call.payload.action === "host.run")).toBe(false);
+    }
+  });
+
+  it("refuses a malformed force field before anything runs", async () => {
+    for (const force of [{ reason: "" }, { reason: "x", stops: "../etc" }, { reason: "x", stops: "beb2bcd3" }, { reason: "x", unit: "ssh" }, { reason: "x".repeat(501) }]) {
+      const flow = await setup({ plan: planWith({ ...hostRun, force } as typeof hostRun), doorkeeper: "VERDICT: pass" });
+      const job = await flow.submit();
+      expect(["blocked_user_approval", "completed", "running"]).not.toContain(job.status);
+      expect(flow.doorkeeperPrompts).toHaveLength(0);
+      expect(flow.executorCalls.some((call) => call.payload.action === "host.run")).toBe(false);
+    }
+  });
+
+  it("is harmless without an active run, but still waits for the click", async () => {
+    const flow = await setup({ plan: planWith(forceRun({})), doorkeeper: "VERDICT: pass", instanceRole: "lab0" });
+    const job = await flow.submit();
+    expect(job.status).toBe("blocked_user_approval");
+    expect(job.output?.forceContext).toMatchObject({ active: [], stops: null, note: expect.stringContaining("no host run is active") });
+    expect(flow.doorkeeperPrompts[0]).toContain("(no active host run:");
+  });
+
+  it("leaves a normal run unchanged: beside the active run it waits in the queue (regression)", async () => {
+    const ids: Ids = {};
+    const helper = fakeHelper(ids);
+    const flow = await setup({ ownedByAutomation: true, plan: planWith(hostRun), doorkeeper: "VERDICT: pass", instanceRole: "lab0", seed: seedHung(ids), hostRunSlotPollMs: 20, executor: (request) => helper.answer(request) });
+    const jobId = await flow.submitted();
+    const deadline = Date.now() + 10_000;
+    while ((flow.inspect.getJob(jobId)?.output?.explanation as { phase?: string } | undefined)?.phase !== "waiting_for_host" && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 20));
+    const job = flow.inspect.getJob(jobId)!;
+    expect(job.output?.hostRunQueue).toMatchObject({ lastRefusal: `another host run is active: ${ids.hung}` });
+    expect(job.output?.forceContext).toBeUndefined();
+    expect(audits(flow, "hermes.host_run.force_requested")).toHaveLength(0);
+    // Leave the queue before the app closes (a withdrawal that meets a start attempt is refused once).
+    let withdrawn = await flow.app.inject({ method: "POST", url: `/api/hermes/jobs/${jobId}/withdraw`, headers: { authorization: `Bearer ${flow.bearer}` }, payload: { reason: "Testende, Reihe verlassen" } });
+    while (withdrawn.statusCode === 403 && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      withdrawn = await flow.app.inject({ method: "POST", url: `/api/hermes/jobs/${jobId}/withdraw`, headers: { authorization: `Bearer ${flow.bearer}` }, payload: { reason: "Testende, Reihe verlassen" } });
+    }
+    expect(withdrawn.statusCode).toBe(200);
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    expect(flow.inspect.getJob(jobId)?.status).toBe("withdrawn");
   });
 });
