@@ -578,10 +578,14 @@ Scope (`deploy/config/automation-scopes.json` gilt nur für neu angelegte Konten
   Journal der Unit, ohne Steuerzeichen, **zeilenweise geschwärzt**: Token-Muster, `password=`/`token=`/`secret=`-
   Zuweisungen, Authorization-Kopfzeilen, private Schlüsselblöcke und die wörtlichen Werte aus
   `api.env`, `executor.env` und `contabo.env`,
-- ein Lauf zur Zeit (Prüfen, Anlegen und Unit-Start unter einer atomaren Sperre).
+- ein Lauf zur Zeit (Prüfen, Anlegen und Unit-Start unter einer atomaren Sperre). Einzige
+  Ausnahme: ein Vorrang-Lauf (`force`, Abschnitt 3b) darf neben einem aktiven Lauf starten,
+  höchstens einer.
 
   Ein zweiter Start wird vor dem ersten Schritt abgewiesen (Exit 75, „another host run is
-  active: <job>“ bzw. „… is starting“). Die API nimmt das nicht als Fehllauf (Karte t_9c04b4de):
+  active: <job>“ bzw. „… is starting“). Seit 31.12.2026 gibt eine Absage die Startsperre sofort
+  wieder frei; vorher lag sie nach jeder Absage fünf Minuten und wies in dieser Zeit jeden
+  weiteren Start als „is starting“ ab (Karte t_2f6931f2). Die API nimmt das nicht als Fehllauf (Karte t_9c04b4de):
   Sie nimmt die Startmarken (`executionStartedAt`, `hostRunRequestedAt`) zurück, stellt den Job
   auf die Phase `waiting_for_host` (`output.hostRunQueue`: seit wann, wie oft abgewiesen, letzte
   Absage; Audit `hermes.host_run.queued`) und fragt alle 15 s erneut. Der Job startet, sobald der
@@ -685,10 +689,14 @@ sshd lief nicht mehr.
   `state.packageAudit` und meldet halb installierte Pakete im Protokoll („OPERATOR: read-only
   run: dpkg --audit reports unfinished packages …“) und als `attention` (`level: "operator"`).
 - **Operator-Handgriff bei einem hängenden ändernden Lauf**: der Helfer beendet einen
-  unterbrechungssicheren Schritt nie selbst. Hängt er nachweislich (Protokoll, `ps`), beendet
-  der Operator den Lauf von Hand: `systemctl stop cockpit-host-run-<jobId>` — das beendet die
-  ganze Unit (`KillMode=control-group`), also auch apt/dpkg darin; danach `dpkg --audit` und bei
-  Bedarf `dpkg --configure -a` von Hand. `status` meldet den Lauf dann als gescheitert.
+  unterbrechungssicheren Schritt nie selbst. Hängt er nachweislich (Protokoll, `ps`), lässt der
+  Operator ihn seit 31.12.2026 per Klick beenden: James bestellt einen Vorrang-Lauf mit
+  `force.stops` = Job-Id des hängenden Laufs (Abschnitt 3b), Jochen gibt ihn auf der Karte frei.
+  Der Helfer ruft dann `systemctl stop cockpit-host-run-<jobId>` auf — das beendet die ganze Unit
+  (`KillMode=control-group`), also auch apt/dpkg darin — und räumt nach einem ändernden Lauf auf,
+  wenn `dpkg --audit` halbfertige Pakete meldet. `status` meldet den Lauf dann als gescheitert.
+  Der Handgriff am Host (`systemctl stop …`, `dpkg --configure -a` von Hand) bleibt nur, wenn API,
+  Executor-Broker oder Helfer selbst nicht mehr antworten (3b, Grenze).
 - **Robustheit des Helfers**: Schreibfehler im Protokoll oder im Laufzustand (z. B. volle Platte)
   beenden den Helfer nicht – auch das Aufräumen läuft dann –, und ein unerwarteter Fehler beendet ihn nicht, solange ein unterbrechungssicherer
   Schritt läuft — sonst endete die Unit (`KillMode=control-group`) und systemd beendete apt/dpkg
@@ -699,6 +707,110 @@ sshd lief nicht mehr.
   ohnehin als `cockpit-runner` (eigene Identität, Karte t_cb81637b) ohne root, sudo und Docker-Socket; die API gibt ihr zusätzlich
   keinen Plan, dessen Text (nicht nur der erste Skriptblock) einen Zustandsschritt nennt — der
   gehört durch die Tür.
+
+## 3b. Vorrang-Lauf (force): wenn ein Lauf hängt
+
+**Anlass.** Auf Lab0 hing seit 30.12.2026 13:08 der host-run `beb2bcd3` („Minecraft sauber
+stoppen“). Er ändert den Host, also ist jeder Schritt unterbrechungssicher (3a), und der Helfer
+beendet ihn nie; er meldet nur `attention`. Der Lauf belegte den einzigen Platz an der Tür. Der
+Auftrag, ihn zu beenden (`b2abfd81`, ein gewöhnlicher host-run mit `systemctl stop
+cockpit-host-run-beb2bcd3-…`), wartete deshalb in der Reihe (`waiting_for_host`): Die Tür sperrte
+genau den Lauf aus, der sie befreien sollte. Übrig blieb nur Jochens Handgriff am Host, und James
+hat auf Lab0 bewusst kein SSH. Jochen, 31.12.2026: „Das Cockpit braucht ein force, damit ein Job
+gestartet werden kann, obwohl ein anderer Lauf hängt.“ Dabei generisch, kein Sonderfall: Über das
+Cockpit soll sich jeder Lauf und jede Aktion anfordern lassen (hängende Units oder Jobs jeder Art
+beenden, neu starten, aufräumen). Das ergänzt „No kill“ vom 11.10.2026: Der Helfer beendet weiter
+nie von sich aus einen Schritt am Zeitlimit. Neu ist nur, dass der Operator per Klick einen Lauf
+beenden lassen kann, statt am Host zu tippen.
+
+**Das Feld.** Das Manifest (`cockpit-host-run/v1`) trägt optional
+`"force": {"reason": "<warum dieser Lauf nicht warten darf, Pflicht, höchstens 500 Zeichen>",
+"stops": "<volle Job-Id>"}`; `stops` ist optional. Andere Felder, ein leerer oder zu langer Grund und
+ein `stops`, das keine kleingeschriebene UUID ist (`../`, `;`, Leerzeichen, ein Unit-Name, eine
+gekürzte Id), machen das Manifest ungültig, in der API (`parseHostRunManifest`) wie im Helfer (64).
+Das Feld ist Teil des signierten Manifests (Manifest-Hash im Envelope); die Freigabe bindet also
+genau dieses `force`. Kein neuer Helfer, keine neue sudoers-Zeile, keine neue Route.
+
+**Was es bewirkt.**
+
+- **Vorrang an der Startsperre.** Ein Lauf mit `force` startet, auch wenn ein anderer Host-Lauf
+  aktiv ist, und läuft parallel zu ihm. Normale Starts bleiben abgewiesen, solange irgendein Lauf
+  aktiv ist, auch ein force-Lauf. Zwei force-Läufe gleichzeitig weist der Helfer ab (Exit 75): Es
+  laufen höchstens zwei Root-Läufe nebeneinander. Den zweiten nimmt die API wie jede Absage in die
+  Reihe (`waiting_for_host`). Einen force-Lauf stellt die API nicht in die Reihe, weil ein anderer
+  Lauf aktiv ist; der Helfer weist ihn dafür nicht ab.
+- **Alles Generische geht in Schritten.** Eine Unit stoppen, einen Container oder Prozess
+  beenden, einen Dienst neu starten, `systemctl reset-failed`, aufräumen: Das sind gewöhnliche
+  Schritte des force-Laufs, und der Türsteher prüft sie wie jeden Schritt.
+- **`stops`: gezielt ablösen.** Vor dem ersten eigenen Schritt (nach dem Netz) prüft der Helfer,
+  ob genau dieser Job ein Lauf dieser Instanz ist und noch aktiv ist. Ist er unbekannt oder nicht
+  mehr aktiv, schreibt er das ins Protokoll, stoppt nichts und macht weiter. Sonst ruft er
+  `systemctl stop cockpit-host-run-<stops>` auf. Der Name entsteht nur aus der geprüften UUID, nie
+  aus freiem Text. Dann wartet er auf das bestätigte Ende (dieselbe Logik wie `status`: drei
+  Lesungen, Prozess weg, systemctl sauber `inactive`/`failed`). Das Ergebnis (`stopped`,
+  `not_found`, `not_active`, `finished`, `still_active`) steht im Laufzustand (`state.force.stop`)
+  und im Protokoll (`== … force: stopped <job> — …`). Hatte der beendete Lauf den Host geändert,
+  folgt dasselbe Aufräumen wie nach einem gescheiterten Paketschritt (sshd, `dpkg --configure -a`,
+  `apt-get -f install`, Dienste), wenn `dpkg --audit` halbfertige Pakete meldet. Das gilt nur in
+  einem ändernden force-Lauf (Netz davor); ein lesender meldet es nur (`state.packageAudit`). Der
+  beendete Job endet über die gewöhnliche `status`-Logik als gescheitert. Die API vermerkt an ihm,
+  wer ihn beendet hat (`output.hostRunStoppedBy`), am force-Job das Ergebnis
+  (`output.hostRunForceStop`), und auditiert `hermes.host_run.force_stopped`. Ist der force-Lauf
+  fertig, starten die wartenden Jobs der Reihe wieder normal.
+
+**Freigabe: immer Jochen.** Ein Manifest mit `force` geht immer auf `blocked_user_approval`, auch
+wenn der Türsteher `pass` sagt. Das ist ein eigener Grund in derselben Mechanik wie der
+Risiko-Riegel (2b): `hostRunForceReason` neben `hostRunRisksNeedingApproval` in `hostRunPolicy`;
+der Envelope trägt kein `gatePassed`. Gefragt wird an denselben drei Stellen: in der Policy, in
+`runHostRun` vor dem Executor und im Root-Helfer (`verifyRequest`, beim Start und in der Unit). Ohne
+`operatorApproved` bricht der Helfer vor jedem Schritt ab (77). Es gibt keine autonome Klasse und
+keinen Telegram-Tipp dafür (`classAEligibility` schließt `force` aus). Eine unvollständige Prüfung
+bleibt `blocked_prerequisite`.
+
+**Hänger-Belege (`output.forceContext`).** Vor der Prüfung und dem Signieren liest die API den
+Zustand der aktiven Läufe dieser Instanz mit dem `status <job>` des Helfers. Kandidaten sind die
+Jobs, denen die API folgt (gestartet, ohne Ergebnis), und der Job aus `stops`; ob ein Lauf aktiv
+ist, entscheidet die Antwort des Helfers. Je Lauf stehen da: Phase, aktueller Schritt und seit wann,
+`attention`-Stufe und -Meldung, Protokolllänge, die letzte `== `-Zeile (mit Zeitstempel des
+Helfers) und die letzte Zeile. Kein Schwellwert entscheidet „hängt“; Jochen und der Türsteher urteilen
+auf den Rohdaten. Ist kein Lauf aktiv, steht das so da. Der force-Lauf ist dann harmlos, braucht aber
+trotzdem den Klick. Der Kontext steht am Job, auf der Karte in „Wartet auf dich“ (`force`, auch im
+Prompt des Erklärers, `doc/setup/wartet-auf-dich.md`) und im Material des Türstehers (Abschnitt
+„Active host runs on this host“, als Daten). Fehlt er dort, ist das Material unvollständig. Nennt
+`stops` keinen aktiven Lauf dieser Instanz (unbekannt, fertig, Status nicht lesbar), endet der Job vor
+Türsteher und Signatur als `blocked_prerequisite` mit Meldung. Audits:
+`hermes.host_run.force_requested` (beim Bestellen, mit Grund, `stops` und den aktiven Läufen),
+`…force_started`, `…force_stopped` (mit Ergebnis). Die Schwärzung gilt wie sonst.
+
+**Was unverändert bleibt.** Türsteher, Policy, Envelope, Circuit Breaker, der Rückweg samt 30-h-Regel
+(Abschnitt 4), der Snapshot vor einem ändernden Lauf und Backup-X4 (2a) gelten auch für force-Läufe.
+Es wird nichts gelöscht, und Agenten bekommen kein SSH.
+
+**Grenze.** force hilft nur, solange API, Executor-Broker und Helfer selbst leben. Hängt die API
+oder der Executor, führt der Weg über das Selbst-Update, den Dienste-Neustart
+(`deploy/recovery/cockpit-break-glass`) oder Jochen am Host. Hängt `systemctl stop` selbst (ein
+Prozess im Zustand D), meldet der force-Lauf `still_active` und läuft weiter. Dann muss Jochen auf den
+Host schauen. Der parallele Lauf teilt den Host mit dem hängenden: Bis `stops` greift, laufen zwei
+Root-Läufe nebeneinander. Eine Paketverwaltung, die der hängende Lauf noch hält, blockiert den
+force-Lauf deshalb weiter (dpkg-Sperre). Ohne `stops` muss der force-Lauf den hängenden in seinen
+Schritten selbst beenden.
+
+**Beispiel (Lab0, „beb2bcd3 ablösen“).** James bestellt mit diesem Manifest im Intent; der Türsteher
+prüft, Jochen gibt frei. Steht der alte Kill-Auftrag `b2abfd81` noch in der Reihe, zieht James ihn
+zurück, solange er nicht freigegeben ist. Ein freigegebener startet nach dem force-Lauf und stoppt
+dann eine Unit, die schon beendet ist.
+
+```host-run
+{"version":"cockpit-host-run/v1","name":"beb2bcd3 ablösen","purpose":"Der host-run beb2bcd3 (Minecraft sauber stoppen) hängt seit 30.12.2026 13:08 in einem unterbrechungssicheren Schritt und belegt den Platz an der Tür. Dieser Vorrang-Lauf beendet genau dessen Unit (force.stops) und zeigt danach, was davon im Journal steht; sonst ändert er nichts.","mutates":true,"force":{"reason":"beb2bcd3 hängt seit 30.12.2026 13:08 (attention operator); der Kill-Auftrag b2abfd81 wartet hinter ihm in der Reihe","stops":"beb2bcd3-9215-42e3-8fc0-4140cefa7cb7"},"steps":[{"name":"Zustand nach dem Stopp","run":"systemctl status cockpit-host-run-beb2bcd3-9215-42e3-8fc0-4140cefa7cb7 --no-pager || true\njournalctl -u cockpit-host-run-beb2bcd3-9215-42e3-8fc0-4140cefa7cb7 -n 30 --no-pager || true","timeoutSeconds":120,"uninterruptible":false}],"checks":[{"name":"Unit von beb2bcd3 beendet","run":"! systemctl is-active --quiet cockpit-host-run-beb2bcd3-9215-42e3-8fc0-4140cefa7cb7","timeoutSeconds":60}],"rollback":["Nichts zurückzunehmen: der Lauf beendet nur die hängende Unit. Minecraft startet bei Bedarf ein eigener Lauf wieder. Der Host-Snapshot vor diesem Lauf bleibt als letzter Rückweg (Zurückspielen nur mit Jochens Freigabe)."],"risk":["contained"]}
+```
+
+Tests: `host-run.test.ts` („priority run (force)“: Feld, Hash, Policy bei pass, Befund, Filter-Stopp und
+unvollständig, Material), `host-run-helper.test.ts` („cockpit-host-run: priority run (force)“:
+Startsperre, Operator-Pflicht beim Start und in der Unit, `stops` nur als UUID, Stopp mit bestätigtem
+Ende und Aufräumen, unbekannter oder fertiger Job), `host-run-flow.test.ts` („priority run (force)“:
+`blocked_user_approval` trotz `pass`, Start nach dem Klick ohne Reihe, `forceContext`, Audits,
+`blocked_prerequisite` bei falschem `stops`, unverändertes Warten ohne force),
+`telegram-approval.test.ts`, `decision-card.test.ts`, `apps/web/src/Inbox.test.tsx`.
 
 ## 4. Netz darunter
 
@@ -1105,7 +1217,7 @@ hebt. Der Normalfall ist Durchlaufen. Das gilt für beide Prüfungen: den Türst
 
 | Prüfergebnis | ohne Backup-Riegel / harten Blocker | mit Backup- oder Risiko-Riegel-Treffer (nur `host.run`) oder hartem Plan-Blocker |
 |---|---|---|
-| **PASS** — Freigabe auf vollständigem Material | läuft ohne Jochen (`ready`) | Jochen entscheidet (`blocked_user_approval`) |
+| **PASS** — Freigabe auf vollständigem Material | läuft ohne Jochen (`ready`) | Jochen entscheidet (`blocked_user_approval`); ebenso ein Vorrang-Lauf (`force`, 3b) |
 | **FINDING** — mindestens ein echter Befund (Türsteher: mit Beleg; Selbstupdate: `GUARANTEE` nicht `UNVERIFIABLE`) | Jochen entscheidet, mit Befund und zitiertem Code (`blocked_user_approval`) | Jochen entscheidet, Befund und Riegel/Blocker zusammen (`blocked_user_approval`); ist der Plan schon `blocked_prerequisite`/`blocked_policy`, bleibt diese Sperre, und der Befund steht in `GET /api/inbox` unter `reviewFindings` |
 | **STOPPED** — Claudes Sicherheitsfilter hat die Antwort des Türstehers gestoppt (`safety_stops` > 0; nur Türsteher, seit 18.11.2026, Karte t_9f370d63) | Jochen entscheidet wie bei FINDING (`blocked_user_approval`), mit dem Hinweis „Begründung vom Filter zurückgehalten“ und den Befunden, die durchkamen; nie `ready` | Jochen entscheidet, Stopp und Riegel zusammen (`blocked_user_approval`) |
 | **INCOMPLETE** — Material fehlt oder zu groß, Prüfer antwortet nicht, Antwort unlesbar, nur `UNVERIFIABLE` bzw. Befunde ohne Beleg | Stopp ohne Freigabe-Angebot (`blocked_prerequisite`): technischer Fehler für James, keine Frage an Jochen | ebenso `blocked_prerequisite` — ungeprüft wird nie zur Freigabe angeboten (nur `blocked_policy` bleibt) |
@@ -1123,7 +1235,7 @@ hebt. Der Normalfall ist Durchlaufen. Das gilt für beide Prüfungen: den Türst
 - INCOMPLETE ist nie ein Durchlass. James klärt die Ursache (Einsammeln reparieren, Lauf
   wiederholen) und reicht neu ein; kommt er nicht weiter, fragt er Jochen selbst.
 - Harte Blocker, die unabhängig vom Prüfergebnis zu Jochen gehen: Risiko-Riegel (Abschnitt 2b, erklärtes `exposure`/`data_loss`/
-  `identity_or_secret`, nur `host.run`); Backup-Riegel (Abschnitt 4, Rolle `vps`: ändernder Lauf ohne Backup ≤ 30 h oder mit
+  `identity_or_secret`, nur `host.run`); Vorrang-Lauf (Abschnitt 3b, Manifest mit `force`, nur `host.run`, seit 31.12.2026, kein Telegram-Tipp); Backup-Riegel (Abschnitt 4, Rolle `vps`: ändernder Lauf ohne Backup ≤ 30 h oder mit
   unlesbarem Zustand, außer Notfall-Abschalten und Backup-Reparatur, seit 16.12.2026, nur `host.run`); Code aus einem geprüften Repo, der nicht der geprüfte Stand ist
   (Abschnitt 2, „Code aus geprüften Repos“, nur `host.run`); für die typisierten Türen die Plan-Policy (`evaluatePlanPolicy`: Risikozone rot, nicht autorisierte Capability, `shell.exception`, `borg.repair`).
 - Die Sicherungskette vor einem verändernden Lauf (borg-Prüfung, Snapshot) hängt nicht an dieser
@@ -1169,7 +1281,7 @@ hebt. Der Normalfall ist Durchlaufen. Das gilt für beide Prüfungen: den Türst
   unbekannt, doppelt, schreibbar oder nur in der Umgebung → `preflight_failed`, Host-Snapshot
   scheitert oder fehlt → `preflight_failed`, nichts ausgeführt; lab0 und vps: keine ReadOnlyPaths an
   der Unit, auch nicht nach einem Neustart, keine Datensperre im Protokoll), Tür (Fehler, Zeitlimit, Prüfschritte,
-  Schwärzung, Neustart mit Fortsetzung, ein Lauf zur Zeit), unterbrechungssichere Schritte mit
+  Schwärzung, Neustart mit Fortsetzung, ein Lauf zur Zeit, Vorrang-Lauf `force` (3b)), unterbrechungssichere Schritte mit
   Attrappen für dpkg/apt-get/ss (langsamer apt überzieht ohne Abbruch, Meldung, harte Obergrenze
   mit Operator-Meldung, Erkennung schlägt `false`, Aufräumen sshd → dpkg → apt-get -f → Dienste;
   ein lesender Lauf räumt nach einem gescheiterten apt-Schritt nicht auf, meldet nur `dpkg --audit`).

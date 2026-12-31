@@ -45,11 +45,26 @@ export interface InboxCard {
   // (decision-card.ts), wenn sie zum Prüfstand des Jobs passt. Fehlt sie, zeigt
   // die Startseite die bisherige Ansicht. `warum` folgt `findings` Satz für Satz.
   decision?: DecisionCard;
+  // Nur hermes-change mit Vorrang-Lauf (force, Karte t_2f6931f2): was beim
+  // Bestellen auf dem Host lief, roh aus dem Status des Helfers (forceContext).
+  force?: InboxForce;
   // Direktlink auf die Karte (Hash-Anker der Startseite).
   link: string;
   jobId?: string;
   approvalId?: string;
   anomalyId?: string;
+}
+
+export interface InboxForce {
+  reason: string;
+  stops: string | null;
+  readAt: string;
+  note: string | null;
+  active: Array<{
+    jobId: string; intent: string; phase: string; status: string; startedAt: string | null;
+    step: string | null; stepSince: string | null; attention: string | null; logChars: number | null;
+    lastMarker: string | null; lastLine: string | null; error: string | null;
+  }>;
 }
 
 const clip = (value: string, limit: number) => (value.length > limit ? `${value.slice(0, limit - 1)}…` : value);
@@ -105,6 +120,32 @@ export function jobFindings(output: Record<string, unknown>): InboxFinding[] {
   return findings;
 }
 
+/** Der Zustand der aktiven Läufe beim Bestellen eines Vorrang-Laufs, für die Karte. */
+export function jobForce(output: Record<string, unknown>): InboxForce | null {
+  if (!output.forceContext || typeof output.forceContext !== "object") return null;
+  const context = record(output.forceContext);
+  const orNull = (value: unknown, limit: number) => (str(value) ? clip(str(value), limit) : null);
+  return {
+    reason: clip(str(context.reason), 500),
+    stops: orNull(context.stops, 64),
+    readAt: str(context.readAt),
+    note: orNull(context.note, 300),
+    active: list(context.active).slice(0, 4).map((run) => {
+      const step = record(run.step);
+      const attention = record(run.attention);
+      return {
+        jobId: clip(str(run.jobId), 64), intent: clip(str(run.intent), 300), phase: clip(str(run.phase), 30), status: clip(str(run.status), 30),
+        startedAt: orNull(run.startedAt, 40),
+        step: str(step.name) ? clip(`${typeof step.index === "number" ? `${step.index} ` : ""}${str(step.name)}`, 200) : null,
+        stepSince: orNull(step.startedAt, 40),
+        attention: str(attention.message) ? clip(`${str(attention.level)}: ${str(attention.message)}`, 300) : null,
+        logChars: typeof run.logChars === "number" ? run.logChars : null,
+        lastMarker: orNull(run.lastMarker, 300), lastLine: orNull(run.lastLine, 300), error: orNull(run.error, 300),
+      };
+    }),
+  };
+}
+
 /** Die ganze Absicht, nur wenn der eine Satz sie nicht schon vollständig trägt. */
 function fullIntent(text: string, title: string): { intent?: string } {
   const flat = text.trim();
@@ -126,6 +167,7 @@ export function hermesJobCard(job: JobRecord, now: number, webUrl: string | null
   // Ohne Envelope gibt es nichts freizugeben: die Karte gilt als abgelaufen.
   const expired = expiresAt ? isExpired(expiresAt, now) : true;
   const decision = decisionCards ? validDecisionCard(output) : null;
+  const force = jobForce(output);
   return {
     id,
     kind: "hermes-change",
@@ -139,6 +181,7 @@ export function hermesJobCard(job: JobRecord, now: number, webUrl: string | null
     ...(expired && str(envelope.expiresAt) && envelope.operatorApproved !== true && now < Date.parse(job.createdAt) + renewHours * 3_600_000
       ? { approvableAfterExpiry: true } : {}),
     ...(decision ? { decision } : {}),
+    ...(force ? { force } : {}),
     link: cardLink(id, webUrl),
     jobId: job.id,
   };

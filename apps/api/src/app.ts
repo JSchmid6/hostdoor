@@ -106,7 +106,9 @@ import {
 import {
   buildHostRunReviewPrompt,
   classifyHostRunFocus,
+  FORCE_STOPS,
   HOST_RUN_HISTORY_HOURS,
+  hostRunForceRun,
   hostRunHistoryFromJobs,
   hostRunManifestHash,
   hostRunPlannerContract,
@@ -128,6 +130,8 @@ import {
   reviewedRepositoryPaths,
   stateStepKinds,
   verifyHostRunFindings,
+  type HostRunForceContext,
+  type HostRunForceRun,
   type HostRunHistory,
   type HostRunManifest,
   type HostRunReviewOutcome,
@@ -2419,7 +2423,7 @@ export async function createApp(options: AppOptions = {}) {
     label: config.forgejoUrl ? `Forgejo ${new URL(config.forgejoUrl).host}` : "Forgejo",
   };
 
-  async function reviewHostRun(jobId: string, manifest: HostRunManifest, proposalDir: string): Promise<HostRunReviewOutcome> {
+  async function reviewHostRun(jobId: string, manifest: HostRunManifest, proposalDir: string, force: HostRunForceContext | null = null): Promise<HostRunReviewOutcome> {
     const loaded = manifest.package ? await loadHostRunPackage(manifest.package, packageSource) : null;
     if (loaded?.problem) {
       return { manifestHash: hostRunManifestHash(manifest), complete: false, missing: [`package: ${loaded.problem}`], focus: classifyHostRunFocus(manifest) };
@@ -2428,7 +2432,7 @@ export async function createApp(options: AppOptions = {}) {
     // Backup holdings as data for the doorkeeper (card t_076d4419); read per review, a gap is logged and named in the prompt.
     const backups = loadBackupPaths(config.backupPathsFile);
     if (backups.problem) console.error(`host-run ${jobId}: backup holdings: ${backups.problem}`);
-    const material = buildHostRunReviewPrompt(manifest, { role: config.instanceRole ?? null, backups, pkg, files: await readReviewedFiles(jobId, manifest), history: hostRunHistory(jobId) });
+    const material = buildHostRunReviewPrompt(manifest, { role: config.instanceRole ?? null, backups, pkg, files: await readReviewedFiles(jobId, manifest), history: hostRunHistory(jobId), force });
     const outcome: HostRunReviewOutcome = { manifestHash: hostRunManifestHash(manifest), complete: material.complete, missing: material.missing, focus: material.focus, reviewedFiles: material.files };
     if (!material.complete) return outcome;
     outcome.reviewPath = path.join(proposalDir, `${jobId}-host-run-review.md`);
@@ -2488,6 +2492,53 @@ export async function createApp(options: AppOptions = {}) {
     if (value) database.createAudit({ actorId: null, action: "hermes.host_run.attention", targetType: "job", targetId: jobId, details: { level: value.level, step: value.step, name: value.name, message: value.message } });
   }
 
+  // Priority run (force, card t_2f6931f2, doc/setup/host-run.md 3b): the state
+  // of the active host runs, read before the envelope is signed with the
+  // helper's own `status <job>`. Candidates are the jobs the API follows (a
+  // started host run without result) and the job `stops` names; the helper's
+  // answer decides whether a run is active. Raw facts only, no threshold.
+  async function readForceContext(jobId: string, manifest: HostRunManifest): Promise<HostRunForceContext> {
+    const force = manifest.force!;
+    const followed = database.listJobsByStatus("hermes-change", "running")
+      .filter((job) => job.id !== jobId && job.output?.hostRun && (typeof job.output.hostRunStartedAt === "string" || typeof job.output.hostRunRequestedAt === "string"))
+      .map((job) => job.id);
+    const candidates = [...new Set([...followed, ...(force.stops && force.stops !== jobId ? [force.stops] : [])])];
+    const active: HostRunForceRun[] = [];
+    for (const candidate of candidates) {
+      const intent = String((database.getJob(candidate)?.output?.explanation as Record<string, unknown> | undefined)?.intent ?? "");
+      try {
+        const current = await hostRunStatus(candidate);
+        if (!current.finished) active.push(hostRunForceRun(candidate, intent, current));
+      } catch (error) {
+        // The job `stops` names must be confirmed active; an unreadable one is not.
+        if (candidate === force.stops) continue;
+        active.push({
+          jobId: candidate, intent: intent.slice(0, 300), name: "", phase: "unknown", status: "unknown", startedAt: null, updatedAt: null,
+          step: null, attention: null, logChars: null, lastMarker: null, lastLine: null, error: (error instanceof Error ? error.message : String(error)).slice(0, 300),
+        });
+      }
+    }
+    return {
+      readAt: new Date().toISOString(), reason: force.reason, stops: force.stops ?? null, active,
+      note: active.length ? null : "no host run is active on this instance (the Cockpit follows none, and the helper reports none for the named job); the priority run changes nothing about waiting, it still needs the operator's click",
+    };
+  }
+
+  // What a priority run reported about the run it ended (state.force.stop):
+  // noted once on both jobs and audited (hermes.host_run.force_stopped).
+  function noteForceStop(jobId: string, state: Record<string, unknown>): void {
+    const force = state.force && typeof state.force === "object" ? state.force as Record<string, unknown> : null;
+    const stop = force?.stop && typeof force.stop === "object" ? force.stop as Record<string, unknown> : null;
+    if (!stop || typeof stop.result !== "string" || typeof stop.job !== "string" || !FORCE_STOPS.test(stop.job)) return;
+    const current = database.getJob(jobId);
+    if (!current || current.output?.hostRunForceStop) return;
+    const record = { job: stop.job, result: stop.result, detail: typeof stop.detail === "string" ? stop.detail.slice(0, 500) : null, at: typeof stop.endedAt === "string" ? stop.endedAt : new Date().toISOString() };
+    database.updateJob(jobId, { status: current.status, output: { ...current.output, hostRunForceStop: record } });
+    const stopped = record.result === "stopped" ? database.getJob(stop.job) : null;
+    if (stopped) database.updateJob(stop.job, { status: stopped.status, output: { ...stopped.output, hostRunStoppedBy: { jobId, at: record.at, detail: record.detail } } });
+    database.createAudit({ actorId: null, action: "hermes.host_run.force_stopped", targetType: "job", targetId: stop.job, details: { by: jobId, result: record.result, detail: record.detail } });
+  }
+
   // Follows a started run until it reports a result. Poll failures are
   // expected while the host reboots; only the deadline ends the wait. A run
   // the helper still reports as active is never given up on: every such
@@ -2499,6 +2550,7 @@ export async function createApp(options: AppOptions = {}) {
     while (Date.now() < deadline) {
       try {
         const current = await hostRunStatus(jobId);
+        if (manifest.force) noteForceStop(jobId, current.state);
         if (current.finished) {
           noteHostRunAttention(jobId, null);
           return hostRunResultText(manifest, current);
@@ -2599,6 +2651,8 @@ export async function createApp(options: AppOptions = {}) {
     // Risk bolt (host-run.ts): a declared risk beyond "contained" waits for the operator too.
     const risks = hostRunRisksNeedingApproval(manifest);
     if (risks.length > 0 && !envelope.operatorApproved) throw new Error(`the host run declares risk ${risks.join(", ")} and runs only with the operator's approval`);
+    // Priority run (force): the same, always (doc/setup/host-run.md 3b).
+    if (manifest.force && !envelope.operatorApproved) throw new Error("the host run is a priority run (force) and runs only with the operator's approval");
     const started = await startHostRunWhenFree(envelope, manifest);
     const startedAt = Date.now();
     // Recorded on the job, so an API restart (a reboot step restarts it too)
@@ -2606,6 +2660,9 @@ export async function createApp(options: AppOptions = {}) {
     const current = database.getJob(envelope.jobId);
     if (current) database.updateJob(envelope.jobId, { status: current.status, output: { ...current.output, hostRunStartedAt: new Date(startedAt).toISOString(), hostRunStart: filterSensitiveContent(started).slice(0, 2000) } });
     database.createAudit({ actorId: envelope.actorId, action: "hermes.host_run.started", targetType: "job", targetId: envelope.jobId, details: { manifestHash: envelope.manifestHash, name: manifest.name, mutates: manifest.mutates } });
+    if (manifest.force) {
+      database.createAudit({ actorId: envelope.actorId, action: "hermes.host_run.force_started", targetType: "job", targetId: envelope.jobId, details: { manifestHash: envelope.manifestHash, reason: manifest.force.reason, stops: manifest.force.stops ?? null } });
+    }
     return await awaitHostRun(envelope.jobId, manifest, startedAt);
   }
 
@@ -2737,7 +2794,10 @@ export async function createApp(options: AppOptions = {}) {
     // (Zweitprüfung t_b73103ef B1: sonst trug eine Neuplanung die alte Karte weiter).
     // syntaxCheck/planPreview/planReview (nur mit COCKPIT_PLAN_REVIEW=on) gehören
     // zum Manifest des Jobs und bleiben über alle späteren Stände sichtbar.
-    const carried = Object.fromEntries(["request", "restarts", "executionStartedAt", "hostRunQueue", "syntaxCheck", "planPreview", "planReview"].filter((key) => key in previous).map((key) => [key, previous[key]]));
+    // forceContext/hostRunForceStop/hostRunStoppedBy: der Vorrang-Lauf (force,
+    // Karte t_2f6931f2) — was beim Bestellen lief, was er beendete, und am
+    // beendeten Job, wer ihn beendete.
+    const carried = Object.fromEntries(["request", "restarts", "executionStartedAt", "hostRunQueue", "syntaxCheck", "planPreview", "planReview", "forceContext", "hostRunForceStop", "hostRunStoppedBy"].filter((key) => key in previous).map((key) => [key, previous[key]]));
     const engines = Object.fromEntries(["agentEngine", "notbetrieb"].filter((key) => key in previous).map((key) => [key, previous[key]]));
     const { agentEngine: _staleEngine, notbetrieb: _staleNotbetrieb, decisionCard: _staleCard, ...fresh } = extra;
     const output: Record<string, unknown> = { ...carried, ...fresh, ...engines, explanation: detail };
@@ -3057,8 +3117,28 @@ export async function createApp(options: AppOptions = {}) {
       // keep the plan safety review and the plan policy.
       let review: ExecutionReview;
       let policy: PlanPolicyResult;
+      let forceRecord: Record<string, unknown> = {};
+      if (hostRun?.force) {
+        // Priority run (card t_2f6931f2): what it would run beside, read before
+        // the review and the signature; `stops` must name the run that is active.
+        const forceContext = await readForceContext(job.id, hostRun);
+        forceRecord = { forceContext };
+        database.createAudit({ actorId: actor.id, action: "hermes.host_run.force_requested", targetType: "job", targetId: job.id, details: {
+          reason: redactSecrets(hostRun.force.reason), stops: hostRun.force.stops ?? null, active: forceContext.active.map((run) => run.jobId),
+        } });
+        const stops = hostRun.force.stops;
+        if (stops && !forceContext.active.some((run) => run.jobId === stops && !run.error)) {
+          updateHermesJob(job.id, "blocked_prerequisite", explanation({
+            phase: "finished", intent, completed: [proposalStep],
+            reason: `The priority run names job ${stops} in force.stops, but that is not an active host run of this instance${forceContext.active.length ? ` (active: ${forceContext.active.map((run) => run.jobId).join(", ")})` : " (no host run is active)"}. Nothing was reviewed or executed.`,
+            neededToContinue: ["Name the active run's job id in force.stops (GET /api/hermes/jobs/:id shows it), or drop stops."],
+            recommendedAction: "Check which host run is active and order again.",
+          }), { plan: planText, proposalPath, hostRun, ...planGate, ...forceRecord });
+          return;
+        }
+      }
       if (hostRun) {
-        const hostRunReview = await reviewHostRun(job.id, hostRun, proposalDir);
+        const hostRunReview = await reviewHostRun(job.id, hostRun, proposalDir, (forceRecord.forceContext as HostRunForceContext | undefined) ?? null);
         // Backup bolt (Jochen 16.12.2026): on the VPS a mutating run without a
         // young backup waits for the operator here, not as preflight_failed in
         // the helper — only then does the job reach the approval click.
@@ -3176,7 +3256,7 @@ export async function createApp(options: AppOptions = {}) {
           evidence: [review.summary, ...policy.evidence], neededToContinue: policy.neededToContinue,
           recommendedAction: policy.status === "blocked_user_approval" ? "Ask the operator to approve or narrow the plan." : "Revise the plan as indicated.",
           rollbackAvailable: policy.rollbackAvailable,
-        }), { plan: planText, safety: review, policy, capabilities, manifest, hostRun, envelope, provenance, proposalPath, ...reviewRecord });
+        }), { plan: planText, safety: review, policy, capabilities, manifest, hostRun, envelope, provenance, proposalPath, ...reviewRecord, ...forceRecord });
         // The decision card for the operator, in the background: the job's
         // answer (and its operatorLink) does not wait for the explainer.
         if (policy.status === "blocked_user_approval") void explainForOperator(job.id);
@@ -3188,7 +3268,7 @@ export async function createApp(options: AppOptions = {}) {
           completed: reviewedSteps,
           evidence: [review.summary, ...policy.evidence], recommendedAction: "Submit an execution request if this plan should run.",
           rollbackAvailable: policy.rollbackAvailable,
-        }), { plan: planText, safety: review, policy, capabilities, manifest, hostRun, envelope, provenance, proposalPath, ...reviewRecord, result: "" });
+        }), { plan: planText, safety: review, policy, capabilities, manifest, hostRun, envelope, provenance, proposalPath, ...reviewRecord, ...forceRecord, result: "" });
         return;
       }
 
@@ -3196,7 +3276,7 @@ export async function createApp(options: AppOptions = {}) {
         phase: "executing", intent, reason: policy.reason,
         completed: reviewedSteps,
         evidence: [review.summary, ...policy.evidence], rollbackAvailable: policy.rollbackAvailable,
-      }), { plan: planText, safety: review, policy, capabilities, manifest, hostRun, envelope, provenance, proposalPath, ...reviewRecord });
+      }), { plan: planText, safety: review, policy, capabilities, manifest, hostRun, envelope, provenance, proposalPath, ...reviewRecord, ...forceRecord });
       // James hat den Job zurückgezogen, während er plante oder geprüft wurde:
       // dann läuft nichts. Zwischen dieser Prüfung und dem Start liegt kein await.
       if (executing.status === "withdrawn") return;
@@ -3226,7 +3306,7 @@ export async function createApp(options: AppOptions = {}) {
         neededToContinue: success ? [] : ["Inspect the structured runner result and complete the failed verification."],
         recommendedAction: success ? activationAction(pendingActivations) : "Correct the reported issue or perform rollback.",
         rollbackAvailable: policy.rollbackAvailable,
-      }), { plan: planText, safety: review, policy, capabilities, manifest, hostRun, envelope, provenance, proposalPath, ...reviewRecord, retainedCapability, result, verification, pendingActivations, elapsedMs: Date.now() - startedAt });
+      }), { plan: planText, safety: review, policy, capabilities, manifest, hostRun, envelope, provenance, proposalPath, ...reviewRecord, ...forceRecord, retainedCapability, result, verification, pendingActivations, elapsedMs: Date.now() - startedAt });
     } catch (error) {
       const preservedOutput = database.getJobForActor(job.id, actor.id)?.output || {};
       const message = error instanceof Error ? error.message : "Change job failed.";

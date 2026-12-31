@@ -122,6 +122,8 @@ export function classAEligibility(job: JobRecord | null, role: InstanceRole | nu
     const foreign = risks.filter((risk) => !CLASS_A_RISKS.has(risk));
     if (foreign.length) no(`declared risk ${foreign.join(", ")}`);
     if (hostRun.package) no("carries a package");
+    // A priority run (force, card t_2f6931f2) is the Cockpit click only.
+    if (hostRun.force) no("is a priority run (force)");
   }
   const envelope = output.envelope as ExecutionEnvelope | undefined;
   if (!envelope || typeof envelope !== "object") no("no execution envelope");

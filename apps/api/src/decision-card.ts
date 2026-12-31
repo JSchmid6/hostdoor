@@ -17,7 +17,7 @@
 //   zeigt die Startseite die bisherige Ansicht (fail closed zum Altverhalten).
 import { randomBytes } from "node:crypto";
 import { hashCanonical } from "./hermes-security.js";
-import { jobFindings, type InboxFinding } from "./inbox.js";
+import { jobFindings, jobForce, type InboxFinding } from "./inbox.js";
 import { redactSecrets } from "./update-review.js";
 
 export type DecisionAction = "Freigeben" | "Ablehnen" | "Einengen";
@@ -50,6 +50,8 @@ export const DECISION_MAX_WARUM = 8;
 const PLAN_BUDGET = 14_000;
 const INTENT_BUDGET = 3_000;
 const FINDING_BUDGET = 1_500;
+// The force context (priority run, card t_2f6931f2): the active runs, compact.
+const FORCE_BUDGET = 2_500;
 
 const record = (value: unknown): Record<string, unknown> => (value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {});
 const str = (value: unknown) => (typeof value === "string" ? value : "");
@@ -152,6 +154,7 @@ export function buildDecisionCardPrompt(output: Record<string, unknown>, role: s
   const intent = clip(str(explanation.intent) || str(record(output.request).intent), INTENT_BUDGET);
   const plan = clip(str(output.plan), PLAN_BUDGET);
   const risk = Array.isArray(hostRun.risk) ? hostRun.risk.map(String).join(", ") : "";
+  const force = jobForce(output);
   const sections = [
     DECISION_CARD_INSTRUCTIONS,
     "",
@@ -162,6 +165,10 @@ export function buildDecisionCardPrompt(output: Record<string, unknown>, role: s
     ] : []),
     "## Why the run stopped (the Cockpit's policy)",
     dataLines(reason || "(no reason stored)"),
+    ...(force ? [
+      "## Priority run (force): the host runs active when it was ordered (read from the root helper; data)",
+      dataLines(clip(JSON.stringify(force, null, 1), FORCE_BUDGET)),
+    ] : []),
     `## Findings (${findings.length}; one W line each, in this order)`,
     ...(findings.length ? findings.map((finding, index) => [
       `W${index + 1}: ${finding.source === "doorkeeper" ? "doorkeeper" : finding.source === "update-review" ? "update reviewer" : "retention service"}, class ${finding.guarantee || "?"}, severity ${finding.severity || "?"}, at ${finding.location || "?"}`,

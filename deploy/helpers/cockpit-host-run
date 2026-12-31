@@ -64,6 +64,13 @@
 //              dpkg --configure -a und apt-get -f install, dann die
 //              Hauptdienste. Ein lesender Lauf räumt nie auf (kein Netz davor);
 //              er meldet nur, was dpkg --audit sagt.
+//   Vorrang    Ein Manifest mit `force` (Jochen 31.12.2026, Karte t_2f6931f2,
+//              doc/setup/host-run.md 3b) läuft nur mit operatorApproved und darf
+//              neben einem aktiven Lauf starten (höchstens ein force-Lauf neben
+//              einem anderen). Mit `stops` beendet er vor seinem ersten Schritt
+//              genau die Unit cockpit-host-run-<stops>, gebaut aus der geprüften
+//              UUID. Der Helfer selbst beendet weiter nie einen Schritt am
+//              Zeitlimit; das Beenden bestellt der Operator per Klick.
 //
 // Verben (gepinnte Grammatik; sudoers erlaubt nur `start` und `status *`):
 //   start             stdin: {"manifest", "envelope", "package"?} — prüfen,
@@ -132,6 +139,12 @@ const OUTPUT_GRACE_MS = 10_000;
 const REPAIR_SERVICES = ["apache2", "mariadb", "docker", "wireguard-ops-cockpit-api", "wireguard-ops-cockpit-executor", "wireguard-ops-cockpit-agent"];
 
 const JOB_ID = /^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$/; // nie "." oder ".."
+// force.stops nennt einen Job der API (randomUUID), nie einen freien Unit-Namen.
+const FORCE_STOPS = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+const FORCE_REASON_MAX = 500;
+// Nach `systemctl stop` so viele Runden auf das bestätigte Ende warten (je Runde
+// die Ende-Logik von `status`: drei Lesungen im Abstand UNIT_END_GAP_MS).
+const FORCE_STOP_ROUNDS = /^\d+$/.test(env.HOST_RUN_FORCE_STOP_ROUNDS || "") ? Number.parseInt(env.HOST_RUN_FORCE_STOP_ROUNDS, 10) : 40;
 const MAX_STEPS = 24;
 const MAX_CHECKS = 16;
 const MAX_REBOOTS = 3;
@@ -162,6 +175,10 @@ const RESUME_GRACE_MS = 2 * 60 * 1000;
 const KEY_BLOCK_MAX_LINES = 200;
 
 function fail(message, code = 64) { process.stderr.write(`${message}\n`); process.exit(code); }
+// Eine Absage unter der Startsperre: geworfen statt fail, damit withStartLock die
+// Sperre wieder freigibt (fail beendet den Prozess am finally vorbei; die Sperre
+// lag dann fünf Minuten und wies jeden weiteren Start als "is starting" ab).
+class Refusal extends Error { constructor(message, code) { super(message); this.code = code; } }
 function now() { return new Date().toISOString(); }
 function canonicalHash(value) { return createHash("sha256").update(JSON.stringify(value)).digest("hex"); }
 
@@ -203,6 +220,12 @@ function verifyRequest(request, { checkExpiry }) {
   if (risks.length > 0 && envelope.operatorApproved !== true) {
     fail(`the run declares risk ${risks.join(", ")} and needs the operator's approval`, 77);
   }
+  // Vorrang-Lauf: immer der Klick des Operators — dieselbe Regel wie
+  // hostRunForceReason in der API (doc/setup/host-run.md 3b).
+  if (manifest.force !== undefined && envelope.operatorApproved !== true) {
+    fail("the run is a forced run (force) and needs the operator's approval", 77);
+  }
+  if (manifest.force?.stops !== undefined && manifest.force.stops === envelope.jobId) fail("invalid host-run manifest: force stops names this run itself");
   return { manifest, envelope };
 }
 
@@ -231,6 +254,12 @@ function validateManifest(manifest) {
   }
   if (!Array.isArray(manifest.rollback) || manifest.rollback.length < 1) bad("rollback");
   if (!Array.isArray(manifest.risk) || manifest.risk.length < 1 || !manifest.risk.every((risk) => typeof risk === "string")) bad("risk");
+  if (manifest.force !== undefined) {
+    const force = manifest.force;
+    if (!force || typeof force !== "object" || Array.isArray(force) || Object.keys(force).some((key) => key !== "reason" && key !== "stops")) bad("force");
+    if (typeof force.reason !== "string" || !force.reason.trim() || force.reason.length > FORCE_REASON_MAX) bad("force reason");
+    if (force.stops !== undefined && (typeof force.stops !== "string" || !FORCE_STOPS.test(force.stops))) bad("force stops (a job uuid)");
+  }
   if (manifest.package !== undefined) {
     const pkg = manifest.package;
     if (!pkg || typeof pkg.repo !== "string" || !PACKAGE_REPO.test(pkg.repo) || typeof pkg.commit !== "string" || !/^[a-f0-9]{40}$/.test(pkg.commit)) bad("package");
@@ -384,11 +413,13 @@ const PROC = env.HOST_RUN_PROC || "/proc";
 const UNIT_END_PROBES = 3;
 const UNIT_END_GAP_MS = /^\d+$/.test(env.HOST_RUN_UNIT_END_GAP_MS || "") ? Number.parseInt(env.HOST_RUN_UNIT_END_GAP_MS, 10) : 3000;
 // Startzeit eines Prozesses (Feld 22 von /proc/<pid>/stat, Ticks seit dem
-// Hochfahren); mit der pid zusammen innerhalb eines Boots eindeutig.
+// Hochfahren); mit der pid zusammen innerhalb eines Boots eindeutig. Ein Zombie
+// (Feld 3 "Z": beendet, nur noch nicht abgeräumt) lebt nicht mehr.
 function processStart(pid) {
   try {
     const stat = readFileSync(`${PROC}/${pid}/stat`, "utf8");
-    return stat.slice(stat.lastIndexOf(")") + 2).split(" ")[19] || null;
+    const fields = stat.slice(stat.lastIndexOf(")") + 2).split(" ");
+    return fields[0] === "Z" ? null : fields[19] || null;
   } catch { return null; }
 }
 function payloadAlive(state) {
@@ -477,18 +508,35 @@ async function start() {
   const { manifest, envelope } = verifyRequest(request, { checkExpiry: true });
   const files = packageContents(manifest, request);
   mkdirSync(STATE_ROOT, { recursive: true, mode: 0o700 });
-  withStartLock(() => startLocked(manifest, envelope, files));
+  try {
+    withStartLock(() => startLocked(manifest, envelope, files));
+  } catch (error) {
+    if (error instanceof Refusal) fail(error.message, error.code);
+    throw error;
+  }
+}
+
+function activeRun(state) {
+  return ACTIVE_PHASES.has(state.phase) && (state.phase === "rebooting" || state.phase === "resuming" || runLive(state));
 }
 
 function startLocked(manifest, envelope, files = null) {
   // Ein Lauf zur Zeit: zwei Root-Läufe, die gleichzeitig Pakete oder Dienste
-  // anfassen, machen beide Ergebnisse unklar.
+  // anfassen, machen beide Ergebnisse unklar. Ausnahme: ein Vorrang-Lauf
+  // (force, nur mit operatorApproved) darf neben einem aktiven Lauf starten,
+  // damit ein hängender Lauf die Tür nicht für den sperrt, der ihn beenden soll —
+  // nie neben einem zweiten force-Lauf (höchstens zwei Root-Läufe nebeneinander).
+  const forced = manifest.force !== undefined;
+  const beside = [];
   for (const other of readdirSync(STATE_ROOT)) {
     if (!JOB_ID.test(other) || other.startsWith(".")) continue;
     let state;
     try { state = readState(other); } catch { continue; }
-    if (other === envelope.jobId) fail(`host run ${other} exists already`, 75);
-    if (ACTIVE_PHASES.has(state.phase) && (state.phase === "rebooting" || state.phase === "resuming" || runLive(state))) fail(`another host run is active: ${other}`, 75);
+    if (other === envelope.jobId) throw new Refusal(`host run ${other} exists already`, 75);
+    if (!activeRun(state)) continue;
+    if (!forced) throw new Refusal(`another host run is active: ${other}`, 75);
+    if (state.force) throw new Refusal(`another host run is active: ${other} (a forced run; only one forced run runs beside another run)`, 75);
+    beside.push(other);
   }
   const dir = runDir(envelope.jobId);
   mkdirSync(dir, { mode: 0o700 });
@@ -500,13 +548,14 @@ function startLocked(manifest, envelope, files = null) {
     steps: manifest.steps.map((step, index) => ({ index: index + 1, name: step.name, reboot: step.reboot === true, status: "pending" })),
     checks: manifest.checks.map((check, index) => ({ index: index + 1, name: check.name, status: "pending" })),
     role: null, borg: null, netException: null, snapshot: null, error: null, startedAt: now(), updatedAt: now(), finishedAt: null,
+    ...(forced ? { force: { reason: manifest.force.reason, stops: manifest.force.stops ?? null, beside, stop: null } } : {}),
   };
   saveStateStrict(state);
   const problem = startUnit(envelope.jobId, runtimeBudget(manifest));
   if (problem) {
     Object.assign(state, { phase: "finished", status: "failed", error: `the run unit did not start: ${problem}`, finishedAt: now() });
     saveState(state);
-    fail(state.error, 70);
+    throw new Refusal(state.error, 70);
   }
   process.stdout.write(`${JSON.stringify({ status: "started", jobId: envelope.jobId, unit: state.unit })}\n`);
 }
@@ -782,6 +831,55 @@ function auditPackagesReadOnly(state, why) {
   saveState(state);
 }
 
+// Vorrang-Lauf mit `stops` (doc/setup/host-run.md 3b): vor dem ersten eigenen
+// Schritt genau die Unit des genannten Laufs dieser Instanz beenden. Der Name
+// entsteht nur aus der geprüften UUID (FORCE_STOPS), nie aus freiem Text. Ist
+// der Job hier unbekannt oder nicht mehr aktiv, wird nichts gestoppt, und der
+// Lauf geht weiter. Das Ende bestätigt dieselbe Logik wie `status` (confirmedEnd).
+// Hat der beendete Lauf das System geändert, folgt dasselbe Aufräumen wie nach
+// einem gescheiterten Paketschritt, wenn dpkg --audit halbfertige Pakete meldet —
+// nur in einem ändernden force-Lauf (Netz davor); ein lesender meldet es nur.
+async function forceStop(state, manifest) {
+  const target = manifest.force.stops;
+  if (!FORCE_STOPS.test(target || "")) fail("invalid force stops", 64);
+  const unit = unitName(target);
+  const record = { job: target, unit, at: now(), result: null, systemctl: null, detail: null, endedAt: null };
+  state.force.stop = record;
+  let other = null;
+  try { other = readState(target); } catch { /* kein Lauf dieser Instanz */ }
+  if (!other) {
+    Object.assign(record, { result: "not_found", detail: `${target} is no host run of this instance; nothing was stopped` });
+  } else if (other.phase === "rebooting" || !activeRun(other)) {
+    Object.assign(record, { result: "not_active", detail: `${target} is not active (phase ${other.phase}, status ${other.status}); nothing was stopped` });
+  } else {
+    log(`== ${now()} force: stopping ${target} (unit ${unit}, phase ${other.phase})`);
+    const out = spawnSync(SYSTEMCTL, ["stop", unit], { encoding: "utf8", timeout: 600000 });
+    record.systemctl = out.status;
+    let current = other;
+    let ended = false;
+    for (let round = 0; round < Math.max(1, FORCE_STOP_ROUNDS) && !ended; round += 1) {
+      if (round > 0) sleepMs(UNIT_END_GAP_MS);
+      try { current = readState(target); } catch { break; }
+      if (current.phase === "finished") break;
+      ended = confirmedEnd(target, current).ended;
+    }
+    if (current.phase === "finished") Object.assign(record, { result: "finished", detail: `${target} wrote its own result (${current.status}) before it ended` });
+    else if (ended) Object.assign(record, { result: "stopped", detail: `${target} ended (systemctl stop exit ${out.status}; confirmed by ${UNIT_END_PROBES} reads)` });
+    else Object.assign(record, { result: "still_active", detail: `${target} did not end after systemctl stop (exit ${out.status}${out.stderr ? `: ${out.stderr.trim().slice(-200)}` : ""}); the operator must look at the host` });
+  }
+  record.endedAt = now();
+  saveState(state);
+  log(`== ${now()} force: ${record.result === "stopped" ? "stopped" : record.result.replace("_", " ")} ${target} — ${record.detail}`);
+  if (record.result !== "stopped" || other?.mutates !== true) return;
+  const why = `the forced stop of ${target}`;
+  if (manifest.mutates) {
+    if (dpkgDirty()) await repairPackages(state, why);
+    else log(`== force: dpkg --audit is clean after ${why}`);
+  } else {
+    auditPackagesReadOnly(state, why);
+  }
+}
+
 function finish(state, status, error = null) {
   Object.assign(state, { phase: "finished", status, error, finishedAt: now() });
   saveState(state);
@@ -914,6 +1012,14 @@ async function payload(jobId) {
     state.phase = "running";
     saveState(state);
     spawnSync(SYSTEMCTL, ["is-system-running", "--wait"], { encoding: "utf8", timeout: 600000 });
+  }
+
+  // Vorrang-Lauf: einmal vor dem ersten eigenen Schritt (nach dem Netz), nie
+  // wieder nach einem Neustart mitten im Lauf.
+  if (manifest.force && state.nextStep === 0 && !state.force?.stop) {
+    state.force ??= { reason: manifest.force.reason, stops: manifest.force.stops ?? null, beside: [], stop: null };
+    log(`== force: priority run${state.force.beside.length ? ` beside ${state.force.beside.join(", ")}` : ""} (operator approved); reason: ${manifest.force.reason}`);
+    if (manifest.force.stops) await forceStop(state, manifest);
   }
 
   if (manifest.package) {

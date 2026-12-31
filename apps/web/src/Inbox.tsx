@@ -48,9 +48,54 @@ export interface InboxCard {
   link: string;
   intent?: string;
   decision?: Decision;
+  // Vorrang-Lauf (force): was beim Bestellen auf dem Host lief (forceContext).
+  force?: ForceContext;
   jobId?: string;
   approvalId?: string;
   anomalyId?: string;
+}
+
+export interface ForceContext {
+  reason: string;
+  stops: string | null;
+  readAt: string;
+  note: string | null;
+  active: Array<{
+    jobId: string; intent: string; phase: string; status: string; startedAt: string | null;
+    step: string | null; stepSince: string | null; attention: string | null; logChars: number | null;
+    lastMarker: string | null; lastLine: string | null; error: string | null;
+  }>;
+}
+
+// Rohdaten zum hängenden Lauf; kein Schwellwert urteilt „hängt“ — Jochen liest selbst.
+function ForceBlock({ force }: { force: ForceContext }) {
+  return (
+    <div className="inbox-force" data-testid="inbox-force">
+      <p className="inbox-reason">
+        <strong>Vorrang-Lauf:</strong> {force.reason}
+        {force.stops ? <> — beendet zuerst Job {force.stops}</> : null}
+      </p>
+      {force.active.length === 0 ? (
+        <p className="inbox-reason">Kein aktiver Lauf beim Bestellen ({when(force.readAt)}){force.note ? `: ${force.note}` : ""}</p>
+      ) : (
+        <ul className="inbox-findings">
+          {force.active.map((run) => (
+            <li key={run.jobId}>
+              <strong>Aktiv: Job {run.jobId}</strong> {run.intent}
+              {run.error ? <div>Status nicht lesbar: {run.error}</div> : (
+                <div>
+                  Phase {run.phase}, seit {run.startedAt ? when(run.startedAt) : "?"}; Schritt {run.step ?? "–"}{run.stepSince ? ` seit ${when(run.stepSince)}` : ""}
+                  {run.attention ? <div>Hinweis: {run.attention}</div> : null}
+                  <div>Protokoll: {run.logChars ?? "?"} Zeichen; letzte Marke: {run.lastMarker ?? "–"}</div>
+                  {run.lastLine && run.lastLine !== run.lastMarker ? <div>letzte Zeile: {run.lastLine}</div> : null}
+                </div>
+              )}
+            </li>
+          ))}
+        </ul>
+      )}
+    </div>
+  );
 }
 
 interface InboxStatus {
@@ -330,6 +375,7 @@ function Card({ card, now, highlighted, onDone }: { card: InboxCard; now: number
               <>
                 <h3 id={`${dialogId}-title`} className="inbox-visually-hidden">{card.decision.was}</h3>
                 <DecisionBlock decision={card.decision} findings={card.findings} />
+                {card.force ? <ForceBlock force={card.force} /> : null}
                 {/* Klebt am unteren Rand des Dialogs: der Knopf bleibt ohne Scrollen sichtbar. */}
                 <div className="inbox-decide-bar">{decide}</div>
                 <details className="inbox-more">
@@ -340,6 +386,7 @@ function Card({ card, now, highlighted, onDone }: { card: InboxCard; now: number
             ) : (
               <>
                 <h3 id={`${dialogId}-title`} className="inbox-title">{card.title}</h3>
+                {card.force ? <ForceBlock force={card.force} /> : null}
                 {details}
                 {decide}
               </>
