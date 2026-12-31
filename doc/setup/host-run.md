@@ -362,7 +362,7 @@ gibt, die auseinanderlaufen kann. Drei Stellen fragen sie:
 1. `hostRunPolicy` (`hostRunRisksNeedingApproval`): aus `pass` wird `blocked_user_approval`
    (Zone rot, Beleg `declared risk: <klasse>`); bei einem belegten Befund kommt der Grund dazu;
    eine unvollständige Prüfung bleibt `blocked_prerequisite`. Der Envelope trägt kein `gatePassed`.
-2. `runHostRun` in der API vor dem Aufruf des Executors.
+2. `runHostRun` in der API vor dem Aufruf des Executors (`hostRunApprovalMissing`, getestet in `host-run.test.ts`).
 3. der Root-Helfer (`verifyRequest`), beim Start und bei jeder Fortsetzung: ohne
    `operatorApproved` Abbruch mit Code 77. Ein Manifest ohne `risk`-Liste ist ungültig (64).
 
@@ -728,6 +728,10 @@ beenden lassen kann, statt am Host zu tippen.
 "stops": "<volle Job-Id>"}`; `stops` ist optional. Andere Felder, ein leerer oder zu langer Grund und
 ein `stops`, das keine kleingeschriebene UUID ist (`../`, `;`, Leerzeichen, ein Unit-Name, eine
 gekürzte Id), machen das Manifest ungültig, in der API (`parseHostRunManifest`) wie im Helfer (64).
+Ein `stops` verlangt `"mutates": true` (Zweitprüfung PR #158, Befund B1): Einen anderen Lauf zu
+beenden ändert das System — mitten in dpkg bleibt ein halbfertiger Paketstand. Nur ein ändernder
+Lauf hat das Netz davor (Rückweg/Snapshot) und räumt danach auf; ein lesender (`mutates: false`)
+mit `stops` ist in API und Helfer ungültig. Ein lesender force-Lauf ohne `stops` bleibt möglich.
 Das Feld ist Teil des signierten Manifests (Manifest-Hash im Envelope); die Freigabe bindet also
 genau dieses `force`. Kein neuer Helfer, keine neue sudoers-Zeile, keine neue Route.
 
@@ -751,8 +755,8 @@ genau dieses `force`. Kein neuer Helfer, keine neue sudoers-Zeile, keine neue Ro
   `not_found`, `not_active`, `finished`, `still_active`) steht im Laufzustand (`state.force.stop`)
   und im Protokoll (`== … force: stopped <job> — …`). Hatte der beendete Lauf den Host geändert,
   folgt dasselbe Aufräumen wie nach einem gescheiterten Paketschritt (sshd, `dpkg --configure -a`,
-  `apt-get -f install`, Dienste), wenn `dpkg --audit` halbfertige Pakete meldet. Das gilt nur in
-  einem ändernden force-Lauf (Netz davor); ein lesender meldet es nur (`state.packageAudit`). Der
+  `apt-get -f install`, Dienste), wenn `dpkg --audit` halbfertige Pakete meldet. Ein Lauf mit
+  `stops` ist immer ein ändernder (siehe „Das Feld“), das Netz liegt also vor dem Stopp. Der
   beendete Job endet über die gewöhnliche `status`-Logik als gescheitert. Die API vermerkt an ihm,
   wer ihn beendet hat (`output.hostRunStoppedBy`), am force-Job das Ergebnis
   (`output.hostRunForceStop`), und auditiert `hermes.host_run.force_stopped`. Ist der force-Lauf
@@ -762,7 +766,8 @@ genau dieses `force`. Kein neuer Helfer, keine neue sudoers-Zeile, keine neue Ro
 wenn der Türsteher `pass` sagt. Das ist ein eigener Grund in derselben Mechanik wie der
 Risiko-Riegel (2b): `hostRunForceReason` neben `hostRunRisksNeedingApproval` in `hostRunPolicy`;
 der Envelope trägt kein `gatePassed`. Gefragt wird an denselben drei Stellen: in der Policy, in
-`runHostRun` vor dem Executor und im Root-Helfer (`verifyRequest`, beim Start und in der Unit). Ohne
+`runHostRun` vor dem Executor (`hostRunApprovalMissing`, Risiko-Riegel und force in einer reinen
+Funktion, damit ein Test sie erreicht) und im Root-Helfer (`verifyRequest`, beim Start und in der Unit). Ohne
 `operatorApproved` bricht der Helfer vor jedem Schritt ab (77). Es gibt keine autonome Klasse und
 keinen Telegram-Tipp dafür (`classAEligibility` schließt `force` aus). Eine unvollständige Prüfung
 bleibt `blocked_prerequisite`.
@@ -805,8 +810,9 @@ dann eine Unit, die schon beendet ist.
 ```
 
 Tests: `host-run.test.ts` („priority run (force)“: Feld, Hash, Policy bei pass, Befund, Filter-Stopp und
-unvollständig, Material), `host-run-helper.test.ts` („cockpit-host-run: priority run (force)“:
-Startsperre, Operator-Pflicht beim Start und in der Unit, `stops` nur als UUID, Stopp mit bestätigtem
+unvollständig, Material, `stops` nur mit `mutates: true`, `hostRunApprovalMissing`),
+`host-run-helper.test.ts` („cockpit-host-run: priority run (force)“: Startsperre, Operator-Pflicht beim
+Start und in der Unit, `stops` nur als UUID und nur in einem ändernden Lauf, Stopp mit bestätigtem
 Ende und Aufräumen, unbekannter oder fertiger Job), `host-run-flow.test.ts` („priority run (force)“:
 `blocked_user_approval` trotz `pass`, Start nach dem Klick ohne Reihe, `forceContext`, Audits,
 `blocked_prerequisite` bei falschem `stops`, unverändertes Warten ohne force),

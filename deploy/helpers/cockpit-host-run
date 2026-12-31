@@ -67,7 +67,7 @@
 //   Vorrang    Ein Manifest mit `force` (Jochen 31.12.2026, Karte t_2f6931f2,
 //              doc/setup/host-run.md 3b) läuft nur mit operatorApproved und darf
 //              neben einem aktiven Lauf starten (höchstens ein force-Lauf neben
-//              einem anderen). Mit `stops` beendet er vor seinem ersten Schritt
+//              einem anderen). Mit `stops` (nur mutates true) beendet er vor seinem ersten Schritt
 //              genau die Unit cockpit-host-run-<stops>, gebaut aus der geprüften
 //              UUID. Der Helfer selbst beendet weiter nie einen Schritt am
 //              Zeitlimit; das Beenden bestellt der Operator per Klick.
@@ -259,6 +259,9 @@ function validateManifest(manifest) {
     if (!force || typeof force !== "object" || Array.isArray(force) || Object.keys(force).some((key) => key !== "reason" && key !== "stops")) bad("force");
     if (typeof force.reason !== "string" || !force.reason.trim() || force.reason.length > FORCE_REASON_MAX) bad("force reason");
     if (force.stops !== undefined && (typeof force.stops !== "string" || !FORCE_STOPS.test(force.stops))) bad("force stops (a job uuid)");
+    // Einen anderen Lauf beenden ändert das System (dpkg mittendrin): nur ein
+    // ändernder Lauf hat das Netz davor und räumt danach auf (Zweitprüfung PR #158, B1).
+    if (force.stops !== undefined && manifest.mutates !== true) bad("force stops ends another run and changes the system; mutates must be true");
   }
   if (manifest.package !== undefined) {
     const pkg = manifest.package;
@@ -837,8 +840,8 @@ function auditPackagesReadOnly(state, why) {
 // der Job hier unbekannt oder nicht mehr aktiv, wird nichts gestoppt, und der
 // Lauf geht weiter. Das Ende bestätigt dieselbe Logik wie `status` (confirmedEnd).
 // Hat der beendete Lauf das System geändert, folgt dasselbe Aufräumen wie nach
-// einem gescheiterten Paketschritt, wenn dpkg --audit halbfertige Pakete meldet —
-// nur in einem ändernden force-Lauf (Netz davor); ein lesender meldet es nur.
+// einem gescheiterten Paketschritt, wenn dpkg --audit halbfertige Pakete meldet.
+// Ein Lauf mit `stops` ist immer ein ändernder (validateManifest), also mit Netz davor.
 async function forceStop(state, manifest) {
   const target = manifest.force.stops;
   if (!FORCE_STOPS.test(target || "")) fail("invalid force stops", 64);
@@ -872,12 +875,8 @@ async function forceStop(state, manifest) {
   log(`== ${now()} force: ${record.result === "stopped" ? "stopped" : record.result.replace("_", " ")} ${target} — ${record.detail}`);
   if (record.result !== "stopped" || other?.mutates !== true) return;
   const why = `the forced stop of ${target}`;
-  if (manifest.mutates) {
-    if (dpkgDirty()) await repairPackages(state, why);
-    else log(`== force: dpkg --audit is clean after ${why}`);
-  } else {
-    auditPackagesReadOnly(state, why);
-  }
+  if (dpkgDirty()) await repairPackages(state, why);
+  else log(`== force: dpkg --audit is clean after ${why}`);
 }
 
 function finish(state, status, error = null) {

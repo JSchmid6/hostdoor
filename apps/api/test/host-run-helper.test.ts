@@ -1713,6 +1713,35 @@ describe("cockpit-host-run: priority run (force)", () => {
     } finally { release(); }
   }, 40_000);
 
+  // Zweitprüfung PR #158, B1: a read-only run has no net before it and repairs
+  // nothing after it, so it must never end a mutating run mid-way (dpkg).
+  it("refuses stops in a read-only run (mutates false) before anything, and the hanging mutating run keeps running", async () => {
+    const release = await startHanging(HUNG);
+    try {
+      writeFileSync(path.join(dir, "dpkg-dirty"), "");
+      const out = run(["start"], request(forced({ stops: HUNG }, { mutates: false }), approved, "job-2"), { HOST_RUN_UNIT_END_GAP_MS: "100" });
+      expect(out.code).toBe(64);
+      expect(out.stderr).toContain("invalid host-run manifest: force stops ends another run and changes the system; mutates must be true");
+      expect(existsSync(path.join(dir, "runs", "job-2"))).toBe(false);
+      const order = orderLog();
+      expect(order).not.toContain("systemctl stop");
+      expect(order).not.toContain("dpkg --configure");
+      expect(readRun(HUNG).phase).toBe("running");
+      // Inside the unit too (a stored request): no stop, no step.
+      const jobDir = path.join(dir, "runs", "job-9");
+      mkdirSync(jobDir, { recursive: true });
+      writeFileSync(path.join(jobDir, "request.json"), request(forced({ stops: HUNG }, { mutates: false }), approved, "job-9"));
+      writeFileSync(path.join(jobDir, "state.json"), JSON.stringify({ version: 1, jobId: "job-9", phase: "preflight", status: "running", nextStep: 0, boots: ["boot-a"], steps: [], checks: [] }));
+      const inUnit = run(["--payload", "job-9"], "", { COCKPIT_HOST_RUN_IN_UNIT: "1" });
+      expect(inUnit.code).toBe(64);
+      expect(orderLog()).not.toContain("systemctl stop");
+      expect(existsSync(path.join(dir, "step-one"))).toBe(false);
+      // A read-only force run without stops still starts beside the active run.
+      expect(run(["start"], request(forced({}, { mutates: false }), approved, "job-3")).code).toBe(0);
+      expect(readRun("job-3").force).toMatchObject({ stops: null, beside: [HUNG], stop: null });
+    } finally { release(); }
+  }, 40_000);
+
   it("stops nothing for a job that is unknown or no longer active, and goes on", () => {
     expect(run(["start"], request(forced({ stops: HUNG }), approved, "job-2")).code).toBe(0);
     expect(readRun("job-2").force.stop).toMatchObject({ job: HUNG, result: "not_found" });

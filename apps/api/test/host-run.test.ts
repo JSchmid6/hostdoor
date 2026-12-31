@@ -11,6 +11,7 @@ import {
   HOST_RUN_CLASS_A,
   HOST_RUN_REVIEW_INSTRUCTIONS,
   classifyHostRunFocus,
+  hostRunApprovalMissing,
   hostRunForceReason,
   hostRunForceRun,
   hostRunHistoryFromJobs,
@@ -1022,6 +1023,18 @@ describe("priority run (force)", () => {
     }
   });
 
+  // Zweitprüfung PR #158, B1: ending another run changes the system, so stops
+  // needs a mutating run (net before, repair after), as in the root helper.
+  it("refuses stops in a read-only run; force without stops stays possible read-only", () => {
+    expect(() => parsed({ ...aptManifest, mutates: false, force: { reason: "x", stops: HUNG } })).toThrow("field stops ends another run and changes the system; mutates cannot be false");
+    expect(parsed({ ...aptManifest, mutates: false, force: { reason: "x" } })).toMatchObject({ mutates: false, force: { reason: "x" } });
+    // What the doorkeeper reads about a stops run is then true: the net comes first, the helper repairs.
+    const manifest = parsed(withForce({ reason: "x", stops: HUNG }));
+    const prompt = buildHostRunReviewPrompt(manifest, { force: context() }).prompt;
+    expect(prompt).toContain("Changes the system (mutates): yes");
+    expect(prompt).toContain("A plan with stops always changes the system (mutates true), so the instance's net is taken before that stop");
+  });
+
   it("always goes to the operator: pass, finding and safety stop; an incomplete review stays a stop for James", () => {
     const manifest = parsed(withForce({ reason: "beb2bcd3 hängt", stops: HUNG }));
     const passed = hostRunPolicy(manifest, forceOutcome(manifest, "VERDICT: pass"));
@@ -1060,6 +1073,19 @@ describe("priority run (force)", () => {
     const example = parseHostRunManifest("```host-run\n" + fence + "```")!;
     expect(example.force).toMatchObject({ stops: HUNG });
     expect(example).toMatchObject({ mutates: true, risk: ["contained"] });
+  });
+
+  // The last check in runHostRun (Zweitprüfung PR #158, M4): risk bolt and force
+  // start only with operatorApproved, whatever the envelope says otherwise.
+  it("lets runHostRun start a force or risky run only with the operator's approval", () => {
+    const force = parsed(withForce({ reason: "x", stops: HUNG }));
+    expect(hostRunApprovalMissing(force, {})).toBe("the host run is a priority run (force) and runs only with the operator's approval");
+    expect(hostRunApprovalMissing(force, { operatorApproved: false })).toContain("priority run (force)");
+    expect(hostRunApprovalMissing(force, { operatorApproved: true })).toBeNull();
+    const risky = parsed({ ...aptManifest, risk: ["exposure"] });
+    expect(hostRunApprovalMissing(risky, {})).toBe("the host run declares risk exposure and runs only with the operator's approval");
+    expect(hostRunApprovalMissing(risky, { operatorApproved: true })).toBeNull();
+    expect(hostRunApprovalMissing(parsed(), {})).toBeNull();
   });
 
   it("names the force run in the policy text only when it is one", () => {

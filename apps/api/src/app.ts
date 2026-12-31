@@ -114,7 +114,7 @@ import {
   hostRunPlannerContract,
   hostRunPolicy,
   hostRunReturnPath,
-  hostRunRisksNeedingApproval,
+  hostRunApprovalMissing,
   hostRunResultText,
   hostRunSafetyRecord,
   intentHostRunManifest,
@@ -2648,11 +2648,9 @@ export async function createApp(options: AppOptions = {}) {
 
   async function runHostRun(envelope: ExecutionEnvelope, manifest: HostRunManifest): Promise<string> {
     if (!config.executorBrokerSocket || !config.executorBrokerSecret) throw new Error("executor broker is not configured");
-    // Risk bolt (host-run.ts): a declared risk beyond "contained" waits for the operator too.
-    const risks = hostRunRisksNeedingApproval(manifest);
-    if (risks.length > 0 && !envelope.operatorApproved) throw new Error(`the host run declares risk ${risks.join(", ")} and runs only with the operator's approval`);
-    // Priority run (force): the same, always (doc/setup/host-run.md 3b).
-    if (manifest.force && !envelope.operatorApproved) throw new Error("the host run is a priority run (force) and runs only with the operator's approval");
+    // Risk bolt and priority run (host-run.ts, doc/setup/host-run.md 2b and 3b): without the operator's approval nothing starts.
+    const missing = hostRunApprovalMissing(manifest, envelope);
+    if (missing) throw new Error(missing);
     const started = await startHostRunWhenFree(envelope, manifest);
     const startedAt = Date.now();
     // Recorded on the job, so an API restart (a reboot step restarts it too)
