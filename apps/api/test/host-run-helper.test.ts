@@ -161,8 +161,9 @@ beforeEach(() => {
     "    echo \"${STUB_UNIT_STATE:-inactive}\";;",
     "  *) if [ -e \"$STUB_DIR/down-$2\" ]; then echo inactive; exit 3; else echo active; fi;; esac;;",
     "  start) echo \"systemctl start $2\" >> \"$STUB_DIR/order.log\"; rm -f \"$STUB_DIR/down-$2\";;",
-    // stop (Vorrang-Lauf, force.stops): beendet den Payload-Prozess des Laufs wie systemd die Unit.
-    "  stop) echo \"systemctl stop $2\" >> \"$STUB_DIR/order.log\"; case \"$2\" in cockpit-host-run-*) pid=$(grep -o '\"pid\": *[0-9]*' \"$STUB_DIR/runs/${2#cockpit-host-run-}/state.json\" 2>/dev/null | grep -o '[0-9]*$'); [ -n \"$pid\" ] && kill -KILL \"$pid\" 2>/dev/null;; esac; exit 0;;",
+    // stop (Vorrang-Lauf, force.stops): beendet den Payload-Prozess des Laufs wie systemd die Unit;
+    // mit "stop-noop" ohne Wirkung (ein Prozess im Zustand D), die Unit bleibt aktiv.
+    "  stop) echo \"systemctl stop $2\" >> \"$STUB_DIR/order.log\"; [ -e \"$STUB_DIR/stop-noop\" ] && exit 0; case \"$2\" in cockpit-host-run-*) pid=$(grep -o '\"pid\": *[0-9]*' \"$STUB_DIR/runs/${2#cockpit-host-run-}/state.json\" 2>/dev/null | grep -o '[0-9]*$'); [ -n \"$pid\" ] && kill -KILL \"$pid\" 2>/dev/null;; esac; exit 0;;",
     "  is-enabled) if [ -e \"$STUB_DIR/absent-$2\" ]; then echo not-found; exit 1; else echo enabled; fi;;",
     "  list-unit-files) echo 'php8.3-fpm.service enabled enabled';;",
     "  reboot) echo reboot >> \"$STUB_DIR/reboot.log\"; exit \"${STUB_REBOOT_RC:-0}\";;",
@@ -1754,6 +1755,42 @@ describe("cockpit-host-run: priority run (force)", () => {
       } finally { release(); }
     }, 40_000);
   }
+
+  // Card t_eefed3cb: a stop without effect (still_active) is an operator
+  // attention until the end of the run. A step's overrun covers it only while
+  // that step runs; after every step it stands again, also in the result.
+  it("keeps attention (operator) for a unit still active after the stop through every step into the result", async () => {
+    const release = await startHanging(HUNG);
+    try {
+      writeFileSync(path.join(dir, "stop-noop"), "");
+      writeFileSync(path.join(dir, "dpkg-dirty"), "");
+      const during = path.join(dir, "during-overrun.json");
+      const steps = [
+        { name: "one", run: `touch ${dir}/step-one`, timeoutSeconds: 30 },
+        { name: "slow", run: `sleep 2; cp ${statePath("job-2")} ${during}`, timeoutSeconds: 1 },
+        { name: "three", run: `touch ${dir}/step-three`, timeoutSeconds: 30 },
+      ];
+      const out = run(["start"], request(forced({ stops: HUNG }, { steps }), approved, "job-2"), { HOST_RUN_UNIT_END_GAP_MS: "50", HOST_RUN_FORCE_STOP_ROUNDS: "2" });
+      expect(out.code).toBe(0);
+      const state = readRun("job-2");
+      expect(state.force.stop).toMatchObject({ job: HUNG, result: "still_active", systemctl: 0 });
+      // The run itself goes on as before (3b): its steps and checks ran, no repair.
+      expect(state).toMatchObject({ phase: "finished", status: "success" });
+      expect(state.steps.map((step: { status: string }) => step.status)).toEqual(["success", "success", "success"]);
+      expect(state.repair).toBeUndefined();
+      expect(orderLog()).not.toContain("dpkg --configure");
+      const expected = { level: "operator", step: "force-stop", name: `systemctl stop cockpit-host-run-${HUNG}` };
+      expect(state.attention).toMatchObject(expected);
+      expect(state.attention.message).toBe(`the stopped run ${HUNG} (unit cockpit-host-run-${HUNG}) is still active after systemctl stop and keeps running beside this priority run — the operator must look at the host`);
+      // While the slow step overran, its own report stood there.
+      expect(JSON.parse(readFileSync(during, "utf8")).attention).toMatchObject({ level: "overrun", step: 2 });
+      const log = readFileSync(path.join(dir, "runs", "job-2", "output.log"), "utf8");
+      expect(log).toContain(`OPERATOR: the stopped run ${HUNG}`);
+      // The answer of `status` carries it to the API; the hanging run is still active.
+      expect(status("job-2").state.attention).toMatchObject(expected);
+      expect(readRun(HUNG).phase).toBe("running");
+    } finally { release(); rmSync(path.join(dir, "stop-noop"), { force: true }); }
+  }, 40_000);
 
   // Zweitprüfung PR #158, B1: a read-only run has no net before it and repairs
   // nothing after it, so it must never end a mutating run mid-way (dpkg).

@@ -170,8 +170,10 @@ Zeitlimit nie beendet. Überzieht er, listet `GET /api/inbox` den laufenden Job 
 (Job-Id, Absicht, `level`, Schritt, Meldung): `overrun` = läuft länger als geplant, `operator` =
 harte Obergrenze (6 h) erreicht, jemand muss auf den Host sehen — beendet wird er trotzdem nicht.
 Ein fertiger Lauf, dessen Ergebnis noch eine `operator`-Meldung trägt (ein Aufräumen von dpkg/apt,
-das nicht sauber endete, auch nach dem Stopp eines Vorrang-Laufs; ein lesender Lauf mit
-halbfertigen Paketen), steht sieben Tage lang ebenfalls dort (`final: true`, Karte t_8410686e).
+das nicht sauber endete, auch nach dem Stopp eines Vorrang-Laufs; ein Vorrang-Lauf, dessen
+gestoppte Unit nach `systemctl stop` noch aktiv ist, `step: "force-stop"`, Karte t_eefed3cb; ein
+lesender Lauf mit halbfertigen Paketen), steht sieben Tage lang ebenfalls dort (`final: true`,
+Karte t_8410686e).
 Zu entscheiden gibt es nichts; James meldet es Jochen. Auch hier sieht ein Automation-Token nur
 Jobs seines eigenen Kontos.
 

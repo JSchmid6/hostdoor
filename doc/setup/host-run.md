@@ -769,7 +769,20 @@ genau dieses `force`. Kein neuer Helfer, keine neue sudoers-Zeile, keine neue Ro
   look at the host“), wie der gescheiterte Paketschritt im normalen Lauf: Seine Schritte liefen sonst
   auf einem halbfertigen Paketstand, und ein `success` verdeckte ihn. `attention` (`operator`,
   `step: "repair"`) bleibt am Ergebnis und so am Job und in `GET /api/inbox` (3a, „Aufräumen nach
-  einem Fehler“); das Protokoll nennt den Snapshot als Rückweg. Ein Lauf mit
+  einem Fehler“); das Protokoll nennt den Snapshot als Rückweg. Endet die Unit nach `systemctl
+  stop` nicht (`still_active`, Karte t_eefed3cb), läuft der force-Lauf weiter wie bisher (unten,
+  „Grenze“), setzt aber `attention` (`level: "operator"`, `step: "force-stop"`, „the stopped run
+  <job> (unit cockpit-host-run-<job>) is still active after systemctl stop and keeps running beside
+  this priority run — the operator must look at the host“) und schreibt „OPERATOR: …“ ins
+  Protokoll. Die Meldung steht bis zum Ende des Laufs und im Ergebnis, auch bei `success`: Nach
+  jedem Schritt und jedem Aufräumschritt, die sonst `attention` leeren, setzt der Helfer sie aus
+  `state.force.stop` wieder (`standingAttention`). Ein `overrun` oder die harte Obergrenze eines
+  laufenden Schritts überdeckt sie nur, solange dieser Schritt läuft; ein späteres gescheitertes
+  Aufräumen (dpkg/apt, 3a) bleibt als die aktuellere `operator`-Meldung am Ergebnis, der Befund
+  steht weiter in `state.force.stop` und `output.hostRunForceStop`. Über `status` kommt sie wie jede
+  `operator`-Meldung des Ergebnisses an den Job (`output.hostRunAttention`, `final: true`) und
+  sieben Tage in `GET /api/inbox` (3a). `stopped`, `not_found`, `not_active` und `finished` setzen
+  keine Meldung. Ein Lauf mit
   `stops` ist immer ein ändernder (siehe „Das Feld“), das Netz liegt also vor dem Stopp. Der
   beendete Job endet über die gewöhnliche `status`-Logik als gescheitert. Die API vermerkt an ihm,
   wer ihn beendet hat (`output.hostRunStoppedBy`), am force-Job das Ergebnis
@@ -811,8 +824,8 @@ Es wird nichts gelöscht, und Agenten bekommen kein SSH.
 **Grenze.** force hilft nur, solange API, Executor-Broker und Helfer selbst leben. Hängt die API
 oder der Executor, führt der Weg über das Selbst-Update, den Dienste-Neustart
 (`deploy/recovery/cockpit-break-glass`) oder Jochen am Host. Hängt `systemctl stop` selbst (ein
-Prozess im Zustand D), meldet der force-Lauf `still_active` und läuft weiter. Dann muss Jochen auf den
-Host schauen. Der parallele Lauf teilt den Host mit dem hängenden: Bis `stops` greift, laufen zwei
+Prozess im Zustand D), meldet der force-Lauf `still_active` als `attention` (`operator`, oben) und läuft
+weiter. Dann muss Jochen auf den Host schauen. Der parallele Lauf teilt den Host mit dem hängenden: Bis `stops` greift, laufen zwei
 Root-Läufe nebeneinander. Eine Paketverwaltung, die der hängende Lauf noch hält, blockiert den
 force-Lauf deshalb weiter (dpkg-Sperre). Ohne `stops` muss der force-Lauf den hängenden in seinen
 Schritten selbst beenden. Auf dem VPS legt ein ändernder force-Lauf seinen Maschinen-Snapshot an,
@@ -835,7 +848,8 @@ unvollständig, Material, `stops` nur mit `mutates: true`, `hostRunApprovalMissi
 `host-run-helper.test.ts` („cockpit-host-run: priority run (force)“: Startsperre, Operator-Pflicht beim
 Start und in der Unit, `stops` nur als UUID und nur in einem ändernden Lauf, Stopp mit bestätigtem
 Ende und Aufräumen, gescheitertes Aufräumen (dpkg bzw. apt-get -f ≠ 0) endet `failed` mit
-`attention`, unbekannter oder fertiger Job), `host-run-flow.test.ts` („priority run (force)“:
+`attention`, wirkungsloser Stopp (`still_active`) behält `attention` über alle Schritte bis ins
+Ergebnis, auch nach einem `overrun`, unbekannter oder fertiger Job), `host-run-flow.test.ts` („priority run (force)“:
 `blocked_user_approval` trotz `pass`, Start nach dem Klick ohne Reihe, `forceContext`, Audits,
 `blocked_prerequisite` bei falschem `stops`, unverändertes Warten ohne force; „uninterruptible
 steps“: `operator`-Meldung des Ergebnisses bleibt am Job und in der Inbox),

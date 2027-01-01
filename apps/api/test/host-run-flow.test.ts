@@ -849,6 +849,21 @@ describe("host door: uninterruptible steps through the API", () => {
     expect((await overrun.app.inject({ method: "GET", url: "/api/inbox", headers: { cookie: overrun.cookie } })).json().attention).toEqual([]);
   });
 
+  // Card t_eefed3cb: a priority run whose stopped unit is still active ends as
+  // before (success) and still carries the operator attention to the inbox.
+  it("keeps the still-active attention of a successful priority run on the job and in the inbox", async () => {
+    const stillActive = { level: "operator", step: "force-stop", name: "systemctl stop cockpit-host-run-x", since: "2027-01-01T10:00:00Z", message: "the stopped run x (unit cockpit-host-run-x) is still active after systemctl stop and keeps running beside this priority run — the operator must look at the host" };
+    const flow = await setup({
+      plan: planWith(hostRun), doorkeeper: "VERDICT: pass",
+      hostState: () => ({ phase: "finished", status: "success", error: null, steps: [{ index: 1, name: "sources", status: "success" }], checks: [{ index: 1, name: "nothing pending", status: "passed" }], attention: stillActive }),
+    });
+    const job = await flow.settled(await flow.submitted());
+    expect(job.status).toBe("completed");
+    expect(job.output?.hostRunAttention).toMatchObject({ level: "operator", step: "force-stop", final: true, message: expect.stringContaining("is still active after systemctl stop") });
+    const inbox = (await flow.app.inject({ method: "GET", url: "/api/inbox", headers: { cookie: flow.cookie } })).json();
+    expect(inbox.attention).toEqual([expect.objectContaining({ jobId: job.id, level: "operator", step: "force-stop" })]);
+  });
+
   it("refuses to hand state steps to the runner role, which its broker can end", async () => {
     const flow = await setup({ plan: "## Plan\n```bash\napt-get update && apt-get -y upgrade\n```\n## Intent\nKeep the host's packages current.", doorkeeper: "VERDICT: pass" });
     const blocked = await flow.submit();
