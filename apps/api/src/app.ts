@@ -2555,7 +2555,8 @@ export async function createApp(options: AppOptions = {}) {
         if (current.finished) {
           // An operator-level attention the run still carries in its result
           // (a repair that did not end cleanly, a read-only run's dirty dpkg
-          // audit) stays on the job; GET /api/inbox lists it (card t_8410686e).
+          // audit, a forced stop whose unit is still active — card t_eefed3cb)
+          // stays on the job; GET /api/inbox lists it (card t_8410686e).
           noteHostRunAttention(jobId, hostRunFinalAttention(current.state.attention));
           return hostRunResultText(manifest, current);
         }

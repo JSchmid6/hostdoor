@@ -790,10 +790,10 @@ async function repairPackages(state, why) {
     },
   });
   repair.dpkg = (await runScript("dpkg --configure -a --force-confdef --force-confold", REPAIR_LIMIT_SECONDS, wait("dpkg --configure -a"))).code;
-  state.attention = null;
+  state.attention = standingAttention(state);
   saveState(state);
   repair.apt = (await runScript("apt-get -f install -y -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold", REPAIR_LIMIT_SECONDS, wait("apt-get -f install"))).code;
-  state.attention = null;
+  state.attention = standingAttention(state);
   // dpkg kann sshd beim Konfigurieren neu gestartet haben (oder nicht): noch einmal.
   repair.sshd = ensureSshd();
   repair.sshdListening = (await runScript("ss -Hltnp | grep -q '\"sshd\"'", 60)).code === 0;
@@ -879,13 +879,28 @@ async function forceStop(state, manifest) {
     else Object.assign(record, { result: "still_active", detail: `${target} did not end after systemctl stop (exit ${out.status}${out.stderr ? `: ${out.stderr.trim().slice(-200)}` : ""}); the operator must look at the host` });
   }
   record.endedAt = now();
+  state.attention = standingAttention(state) ?? state.attention;
   saveState(state);
   log(`== ${now()} force: ${record.result === "stopped" ? "stopped" : record.result.replace("_", " ")} ${target} — ${record.detail}`);
+  if (record.result === "still_active") log(`== ${now()} OPERATOR: ${state.attention.message}`);
   if (record.result !== "stopped" || other?.mutates !== true) return true;
   const why = `the forced stop of ${target}`;
   if (dpkgDirty()) return repairPackages(state, why);
   log(`== force: dpkg --audit is clean after ${why}`);
   return true;
+}
+
+// Endet die gestoppte Unit nach `systemctl stop` nicht (still_active, 3b), ist
+// das eine `operator`-Meldung bis zum Ende des Laufs (Karte t_eefed3cb): Nach
+// jedem Schritt und jedem Aufräumschritt steht sie statt null wieder da. Eine
+// Meldung eines laufenden Schritts (overrun, harte Obergrenze) überdeckt sie
+// nur, solange er läuft; eine spätere operator-Meldung (gescheitertes
+// Aufräumen) bleibt als die aktuellere am Ergebnis, state.force.stop behält
+// den Befund. Aus dem Laufzustand abgeleitet, also auch nach einem Neustart.
+function standingAttention(state) {
+  const stop = state.force?.stop;
+  if (stop?.result !== "still_active") return null;
+  return { level: "operator", step: "force-stop", name: `systemctl stop ${stop.unit}`, since: stop.endedAt, message: `the stopped run ${stop.job} (unit ${stop.unit}) is still active after systemctl stop and keeps running beside this priority run — the operator must look at the host` };
 }
 
 function finish(state, status, error = null) {
@@ -1087,7 +1102,7 @@ async function payload(jobId) {
     // (a background child kept the output open until the kill).
     const ok = result.code === 0 && !result.timedOut;
     Object.assign(record, { status: ok ? "success" : "failed", exitCode: result.code, timedOut: result.timedOut, overrun: result.overran, endedAt: now() });
-    state.attention = null;
+    state.attention = standingAttention(state);
     state.nextStep = index + 1;
     saveState(state);
     if (!ok) {
