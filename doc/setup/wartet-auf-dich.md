@@ -169,6 +169,9 @@ Schritt, der Zustand ändert (Pakete, GitLab, Migrationen, docker compose, Umsch
 Zeitlimit nie beendet. Überzieht er, listet `GET /api/inbox` den laufenden Job unter `attention`
 (Job-Id, Absicht, `level`, Schritt, Meldung): `overrun` = läuft länger als geplant, `operator` =
 harte Obergrenze (6 h) erreicht, jemand muss auf den Host sehen — beendet wird er trotzdem nicht.
+Ein fertiger Lauf, dessen Ergebnis noch eine `operator`-Meldung trägt (ein Aufräumen von dpkg/apt,
+das nicht sauber endete, auch nach dem Stopp eines Vorrang-Laufs; ein lesender Lauf mit
+halbfertigen Paketen), steht sieben Tage lang ebenfalls dort (`final: true`, Karte t_8410686e).
 Zu entscheiden gibt es nichts; James meldet es Jochen. Auch hier sieht ein Automation-Token nur
 Jobs seines eigenen Kontos.
 

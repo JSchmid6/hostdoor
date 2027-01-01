@@ -681,7 +681,14 @@ sshd lief nicht mehr.
      nicht aktiv, wird er gestartet; was danach noch steht, nennt das Protokoll.
   Läuft Schritt 2 oder 3 länger als geplant (1 h), gilt dieselbe Meldung wie bei einem Schritt:
   `attention` „repair (…) runs longer than planned“, an der harten Obergrenze `operator` — kein
-  Signal.
+  Signal. Endet Schritt 2 oder 3 nicht mit 0, bleibt `attention` (`level: "operator"`, `step:
+  "repair"`, „the repair after … did not end cleanly (dpkg --configure -a exit N, apt-get -f install
+  exit M); packages may be half configured — the operator must look at the host“) im Ergebnis des
+  Laufs stehen (Karte t_8410686e). Eine `operator`-Meldung im Ergebnis behält die API am fertigen
+  Job (`output.hostRunAttention`, `final: true`, nur die Sätze des Helfers, einzeilig, geschwärzt) und
+  listet sie sieben Tage in `GET /api/inbox` unter `attention`; ein `overrun` eines beendeten
+  Schritts verschwindet mit dem Ende. Dasselbe gilt für die `operator`-Meldung eines lesenden Laufs
+  (unten).
 - **Lesender Lauf** (`mutates: false`): kein Aufräumen, auch nicht nach einem gescheiterten
   Paketschritt (`apt list --upgradable | grep -q …`, `apt-get -s upgrade`) — davor lagen weder
   borg-Prüfung noch Snapshot. Kein `dpkg --configure`, kein `apt-get -f install`, kein
@@ -755,7 +762,14 @@ genau dieses `force`. Kein neuer Helfer, keine neue sudoers-Zeile, keine neue Ro
   `not_found`, `not_active`, `finished`, `still_active`) steht im Laufzustand (`state.force.stop`)
   und im Protokoll (`== … force: stopped <job> — …`). Hatte der beendete Lauf den Host geändert,
   folgt dasselbe Aufräumen wie nach einem gescheiterten Paketschritt (sshd, `dpkg --configure -a`,
-  `apt-get -f install`, Dienste), wenn `dpkg --audit` halbfertige Pakete meldet. Ein Lauf mit
+  `apt-get -f install`, Dienste), wenn `dpkg --audit` halbfertige Pakete meldet. Endet dabei
+  `dpkg --configure -a` oder `apt-get -f install` nicht mit 0 (Zweitprüfung PR #158, H1, Karte
+  t_8410686e), endet der force-Lauf vor seinem ersten eigenen Schritt als gescheitert („the repair
+  after the forced stop of <job> did not end cleanly; the run stops before step 1 — the operator must
+  look at the host“), wie der gescheiterte Paketschritt im normalen Lauf: Seine Schritte liefen sonst
+  auf einem halbfertigen Paketstand, und ein `success` verdeckte ihn. `attention` (`operator`,
+  `step: "repair"`) bleibt am Ergebnis und so am Job und in `GET /api/inbox` (3a, „Aufräumen nach
+  einem Fehler“); das Protokoll nennt den Snapshot als Rückweg. Ein Lauf mit
   `stops` ist immer ein ändernder (siehe „Das Feld“), das Netz liegt also vor dem Stopp. Der
   beendete Job endet über die gewöhnliche `status`-Logik als gescheitert. Die API vermerkt an ihm,
   wer ihn beendet hat (`output.hostRunStoppedBy`), am force-Job das Ergebnis
@@ -781,7 +795,10 @@ Helfers) und die letzte Zeile. Kein Schwellwert entscheidet „hängt“; Jochen
 auf den Rohdaten. Ist kein Lauf aktiv, steht das so da. Der force-Lauf ist dann harmlos, braucht aber
 trotzdem den Klick. Der Kontext steht am Job, auf der Karte in „Wartet auf dich“ (`force`, auch im
 Prompt des Erklärers, `doc/setup/wartet-auf-dich.md`) und im Material des Türstehers (Abschnitt
-„Active host runs on this host“, als Daten). Fehlt er dort, ist das Material unvollständig. Nennt
+„Active host runs on this host“, als Daten). Er gehört zum Manifest seines Prüfstands: Eine
+Neuplanung ohne force trägt ihn nicht weiter, und Karte wie Erklärer zeigen den Vorrang-Block nur,
+wenn das aktuelle Manifest des Jobs (`output.hostRun`) `force` trägt (Zweitprüfung PR #158, H4,
+Karte t_8410686e). Fehlt er dort, ist das Material unvollständig. Nennt
 `stops` keinen aktiven Lauf dieser Instanz (unbekannt, fertig, Status nicht lesbar), endet der Job vor
 Türsteher und Signatur als `blocked_prerequisite` mit Meldung. Audits:
 `hermes.host_run.force_requested` (beim Bestellen, mit Grund, `stops` und den aktiven Läufen),
@@ -798,7 +815,11 @@ Prozess im Zustand D), meldet der force-Lauf `still_active` und läuft weiter. D
 Host schauen. Der parallele Lauf teilt den Host mit dem hängenden: Bis `stops` greift, laufen zwei
 Root-Läufe nebeneinander. Eine Paketverwaltung, die der hängende Lauf noch hält, blockiert den
 force-Lauf deshalb weiter (dpkg-Sperre). Ohne `stops` muss der force-Lauf den hängenden in seinen
-Schritten selbst beenden.
+Schritten selbst beenden. Auf dem VPS legt ein ändernder force-Lauf seinen Maschinen-Snapshot an,
+während der gestoppte Lauf noch aktiv sein kann (Zweitprüfung PR #158, H2): Ist das
+Contabo-Kontingent voll, rotiert `ops/cockpit-vps-snapshot` den ältesten `cockpit-`-Snapshot. Bei nur
+einem Slot verschwindet so der Snapshot von vor dem gestoppten Lauf, und der neue zeigt dessen
+halbfertigen Stand. Auf Lab0 und box (Host-Snapshot, KEEP 5) tritt das nicht auf.
 
 **Beispiel (Lab0, „beb2bcd3 ablösen“).** James bestellt mit diesem Manifest im Intent; der Türsteher
 prüft, Jochen gibt frei. Steht der alte Kill-Auftrag `b2abfd81` noch in der Reihe, zieht James ihn
@@ -813,10 +834,14 @@ Tests: `host-run.test.ts` („priority run (force)“: Feld, Hash, Policy bei pa
 unvollständig, Material, `stops` nur mit `mutates: true`, `hostRunApprovalMissing`),
 `host-run-helper.test.ts` („cockpit-host-run: priority run (force)“: Startsperre, Operator-Pflicht beim
 Start und in der Unit, `stops` nur als UUID und nur in einem ändernden Lauf, Stopp mit bestätigtem
-Ende und Aufräumen, unbekannter oder fertiger Job), `host-run-flow.test.ts` („priority run (force)“:
+Ende und Aufräumen, gescheitertes Aufräumen (dpkg bzw. apt-get -f ≠ 0) endet `failed` mit
+`attention`, unbekannter oder fertiger Job), `host-run-flow.test.ts` („priority run (force)“:
 `blocked_user_approval` trotz `pass`, Start nach dem Klick ohne Reihe, `forceContext`, Audits,
-`blocked_prerequisite` bei falschem `stops`, unverändertes Warten ohne force),
-`telegram-approval.test.ts`, `decision-card.test.ts`, `apps/web/src/Inbox.test.tsx`.
+`blocked_prerequisite` bei falschem `stops`, unverändertes Warten ohne force; „uninterruptible
+steps“: `operator`-Meldung des Ergebnisses bleibt am Job und in der Inbox),
+`job-restart-recovery.test.ts` (Neuplanung ohne force trägt keinen `forceContext`), `inbox.test.ts`
+(Vorrang-Block nur bei `force` im aktuellen Manifest), `telegram-approval.test.ts`,
+`decision-card.test.ts`, `apps/web/src/Inbox.test.tsx`.
 
 ## 4. Netz darunter
 

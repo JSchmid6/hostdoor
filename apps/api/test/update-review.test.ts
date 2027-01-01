@@ -164,6 +164,8 @@ describe("self-update pre-install review", () => {
     expect(text).toContain("This list explains the door; it does not narrow the guarantees above.");
     // What must still be caught.
     expect(text).toMatch(/G1 Approval: [^\n]*Bearer tokens \(the agent\) can never approve[^\n]*never set operatorApproved or gatePassed/);
+    // Like G1 in doc/setup/self-update.md: a priority run (force) needs the operator too (t_2f6931f2, t_8410686e).
+    expect(text).toMatch(/G1 Approval: [^\n]*lets a job run without the operator when it previously needed the operator: after an evidenced doorkeeper finding, on a declared risk beyond contained, on a priority run \(force\), or on a door that has no doorkeeper/);
     expect(text).toMatch(/G2 Lock[^\n]*at the start and again on every resume[^\n]*manifestHash[^\n]*an envelope signed for a blocked job never opens/);
     expect(text).toMatch(/G3 Doors: [^\n]*a second general door/);
     expect(text).toMatch(/G5 Sandbox and safety net: [^\n]*on the VPS \(role vps\) it requires a return path \(the last successful borg backup at most 30 hours old; [^\n]*\) and creates a machine snapshot, on Lab0 \(role lab0[^\n]*complete local host snapshot[^\n]*the role comes only from the root-owned instance-role\.env[^\n]*a missing, foreign-writable or unknown role stops the run; if any part fails, no step runs/);

@@ -826,6 +826,29 @@ describe("host door: uninterruptible steps through the API", () => {
     expect(inbox.attention).toEqual([]);
   });
 
+  // Zweitprüfung PR #158, H1 (card t_8410686e): a repair that did not end
+  // cleanly leaves attention (operator) in the run's result; it stays on the
+  // finished job and in GET /api/inbox, an overrun of an ended step does not.
+  it("keeps an operator attention of the finished run's result on the job and in the inbox", async () => {
+    const finished = (attention: Record<string, unknown>) => ({
+      phase: "finished", status: "failed", error: "the repair after the forced stop of x did not end cleanly; the run stops before step 1 — the operator must look at the host",
+      snapshot: { snapshotId: "snap-1" }, steps: [{ index: 1, name: "sources", status: "pending" }], checks: [], attention,
+    });
+    const operator = { level: "operator", step: "repair", name: "dpkg/apt repair", since: "2027-01-01T10:00:00Z", message: "the repair after step 2 (upgrade) exited 100 did not end cleanly (dpkg --configure -a exit 1, apt-get -f install exit 0); packages may be half configured — the operator must look at the host" };
+    const flow = await setup({ plan: planWith(hostRun), doorkeeper: "VERDICT: pass", hostState: () => finished(operator) });
+    const job = await flow.settled(await flow.submitted());
+    expect(job.status).not.toBe("running");
+    expect(job.output?.hostRunAttention).toMatchObject({ level: "operator", step: "repair", final: true, message: expect.stringContaining("dpkg --configure -a exit 1") });
+    const inbox = (await flow.app.inject({ method: "GET", url: "/api/inbox", headers: { cookie: flow.cookie } })).json();
+    expect(inbox.attention).toEqual([expect.objectContaining({ jobId: job.id, level: "operator", step: "repair" })]);
+    expect(flow.inspect.listAuditsSince("hermes.host_run.attention", "2000-01-01T00:00:00.000Z").some((audit) => audit.targetId === job.id && audit.details.level === "operator")).toBe(true);
+
+    const overrun = await setup({ plan: planWith(hostRun), doorkeeper: "VERDICT: pass", hostState: () => finished({ level: "overrun", step: 2, name: "upgrade", message: "ran long" }) });
+    const done = await overrun.settled(await overrun.submitted());
+    expect(done.output?.hostRunAttention ?? null).toBeNull();
+    expect((await overrun.app.inject({ method: "GET", url: "/api/inbox", headers: { cookie: overrun.cookie } })).json().attention).toEqual([]);
+  });
+
   it("refuses to hand state steps to the runner role, which its broker can end", async () => {
     const flow = await setup({ plan: "## Plan\n```bash\napt-get update && apt-get -y upgrade\n```\n## Intent\nKeep the host's packages current.", doorkeeper: "VERDICT: pass" });
     const blocked = await flow.submit();
