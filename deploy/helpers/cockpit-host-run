@@ -753,7 +753,9 @@ function runScript(script, timeoutSeconds, { uninterruptible = false, pipefail =
 // Nach einem gescheiterten Paketschritt: sshd zuerst (ohne ihn ist der Host
 // nicht mehr erreichbar), dann dpkg fertig konfigurieren und Abhängigkeiten
 // reparieren, dann die Hauptdienste. Alles unterbrechungssicher; das Ergebnis
-// steht in state.repair und im Protokoll.
+// steht in state.repair und im Protokoll. Endet dpkg oder apt-get -f nicht mit
+// 0, bleibt `attention` (operator) im Laufzustand stehen: der Paketstand kann
+// halb fertig sein. Rückgabe: true, wenn beide sauber endeten.
 function systemctl(args) {
   const out = spawnSync(SYSTEMCTL, args, { encoding: "utf8", timeout: 300000 });
   return { code: out.status, text: (out.stdout || "").trim() };
@@ -808,6 +810,11 @@ async function repairPackages(state, why) {
   saveState(state);
   const down = repair.services.filter((item) => item.before !== null && item.after !== "active").map((item) => item.unit);
   log(`== repair done: dpkg exit ${repair.dpkg}, apt-get -f exit ${repair.apt}, sshd ${repair.sshd.after}${repair.sshdListening ? " (listening)" : " (NOT listening)"}${down.length ? `, still down: ${down.join(", ")}` : ", services up"}`);
+  if (repair.dpkg === 0 && repair.apt === 0) return true;
+  state.attention = { level: "operator", step: "repair", name: "dpkg/apt repair", since: now(), message: `the repair after ${why} did not end cleanly (dpkg --configure -a exit ${repair.dpkg}, apt-get -f install exit ${repair.apt}); packages may be half configured — the operator must look at the host` };
+  saveState(state);
+  log(`== ${now()} OPERATOR: ${state.attention.message}`);
+  return false;
 }
 
 // dpkg --audit nennt halb installierte Pakete; leer = nichts aufzuräumen.
@@ -842,6 +849,7 @@ function auditPackagesReadOnly(state, why) {
 // Hat der beendete Lauf das System geändert, folgt dasselbe Aufräumen wie nach
 // einem gescheiterten Paketschritt, wenn dpkg --audit halbfertige Pakete meldet.
 // Ein Lauf mit `stops` ist immer ein ändernder (validateManifest), also mit Netz davor.
+// Rückgabe: false, wenn dieses Aufräumen nicht sauber endete (H1, Karte t_8410686e).
 async function forceStop(state, manifest) {
   const target = manifest.force.stops;
   if (!FORCE_STOPS.test(target || "")) fail("invalid force stops", 64);
@@ -873,10 +881,11 @@ async function forceStop(state, manifest) {
   record.endedAt = now();
   saveState(state);
   log(`== ${now()} force: ${record.result === "stopped" ? "stopped" : record.result.replace("_", " ")} ${target} — ${record.detail}`);
-  if (record.result !== "stopped" || other?.mutates !== true) return;
+  if (record.result !== "stopped" || other?.mutates !== true) return true;
   const why = `the forced stop of ${target}`;
-  if (dpkgDirty()) await repairPackages(state, why);
-  else log(`== force: dpkg --audit is clean after ${why}`);
+  if (dpkgDirty()) return repairPackages(state, why);
+  log(`== force: dpkg --audit is clean after ${why}`);
+  return true;
 }
 
 function finish(state, status, error = null) {
@@ -1018,7 +1027,12 @@ async function payload(jobId) {
   if (manifest.force && state.nextStep === 0 && !state.force?.stop) {
     state.force ??= { reason: manifest.force.reason, stops: manifest.force.stops ?? null, beside: [], stop: null };
     log(`== force: priority run${state.force.beside.length ? ` beside ${state.force.beside.join(", ")}` : ""} (operator approved); reason: ${manifest.force.reason}`);
-    if (manifest.force.stops) await forceStop(state, manifest);
+    // Scheitert das Aufräumen nach dem Stopp, endet der Lauf wie nach einem
+    // gescheiterten Paketschritt: gescheitert, ohne eigene Schritte auf einem
+    // halbfertigen Paketstand; `attention` (operator) bleibt am Ergebnis stehen.
+    if (manifest.force.stops && !(await forceStop(state, manifest))) {
+      return finish(state, "failed", `the repair after the forced stop of ${manifest.force.stops} did not end cleanly; the run stops before step 1 — the operator must look at the host`);
+    }
   }
 
   if (manifest.package) {

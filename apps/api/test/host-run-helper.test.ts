@@ -109,7 +109,8 @@ beforeEach(() => {
     "#!/bin/bash",
     `echo "dpkg $*" >> "${dir}/order.log"`,
     `if [ "$1" = --audit ]; then [ -e "${dir}/dpkg-dirty" ] && echo 'The following packages are only half configured'; exit 0; fi`,
-    `if [ "$1" = --configure ]; then sleep "$(cat "${dir}/dpkg-sleep" 2>/dev/null || echo 0)"; fi`,
+    `if [ "$1" = --configure ]; then sleep "$(cat "${dir}/dpkg-sleep" 2>/dev/null || echo 0)"; [ -e "${dir}/dpkg-configure-fail" ] && exit 1; fi`,
+    "exit 0",
   ].join("\n"));
   write(path.join(dir, "bin", "apt-get"), [
     "#!/bin/bash",
@@ -121,6 +122,7 @@ beforeEach(() => {
     `  [ -e "${dir}/lock-state" ] && chmod 500 "${dir}/runs/job-1"`,
     `  [ -e "${dir}/apt-fail" ] && { echo 'E: Sub-process /usr/bin/dpkg returned an error code (1)' >&2; exit 100; }`,
     "  echo 'Setting up openssh-server' ;;",
+    `*"-f install"*) if [ -e "${dir}/apt-fix-fail" ]; then exit 100; fi ;;`,
     "esac",
   ].join("\n"));
   write(path.join(dir, "bin", "ss"), [
@@ -1422,6 +1424,19 @@ describe("cockpit-host-run: state steps are never ended", () => {
     expect(services["wireguard-ops-cockpit-api"]).toMatchObject({ after: "active" });
     expect(logTail).toContain("sshd is not running — starting it first");
     expect(logTail).toContain("repair done: dpkg exit 0, apt-get -f exit 0, sshd active (listening)");
+    // A clean repair leaves no attention behind.
+    expect(state.attention).toBeNull();
+  });
+
+  it("leaves attention (operator) in the result when the repair itself does not end cleanly", () => {
+    writeFileSync(path.join(dir, "apt-fail"), "");
+    writeFileSync(path.join(dir, "dpkg-configure-fail"), "");
+    run(["start"], request(stateManifest({ steps: [{ name: "upgrade", run: "apt-get upgrade -y", timeoutSeconds: 60 }] })));
+    const { state, logTail } = status();
+    expect(state.status).toBe("failed");
+    expect(state.repair).toMatchObject({ dpkg: 1, apt: 0 });
+    expect(state.attention).toMatchObject({ level: "operator", step: "repair", message: expect.stringContaining("(dpkg --configure -a exit 1, apt-get -f install exit 0)") });
+    expect(logTail).toContain("OPERATOR: the repair after step 1 (upgrade) exited 100 did not end cleanly");
   });
 
   it("repairs after any failed step of a mutating run that left dpkg half done", () => {
@@ -1712,6 +1727,33 @@ describe("cockpit-host-run: priority run (force)", () => {
       expect(run(["start"], request(manifest(), {}, "job-3")).code).toBe(0);
     } finally { release(); }
   }, 40_000);
+
+  // Zweitprüfung PR #158, H1 (card t_8410686e): a repair after the stop that
+  // does not end cleanly fails the force run before its own steps and leaves
+  // `attention` (operator) in its result, instead of "success".
+  for (const [marker, dpkg, apt] of [["dpkg-configure-fail", 1, 0], ["apt-fix-fail", 0, 100]] as const) {
+    it(`fails the force run and reports attention when the repair after the stop fails (${marker})`, async () => {
+      const release = await startHanging(HUNG);
+      try {
+        writeFileSync(path.join(dir, "dpkg-dirty"), "");
+        writeFileSync(path.join(dir, marker), "");
+        const out = run(["start"], request(forced({ stops: HUNG }, { steps: [{ name: "one", run: `touch ${dir}/step-one`, timeoutSeconds: 30 }] }), approved, "job-2"), { HOST_RUN_UNIT_END_GAP_MS: "100" });
+        expect(out.code).toBe(0);
+        const state = readRun("job-2");
+        expect(state.force.stop).toMatchObject({ result: "stopped" });
+        expect(state.repair).toMatchObject({ why: `the forced stop of ${HUNG}`, dpkg, apt });
+        expect(state).toMatchObject({ phase: "finished", status: "failed" });
+        expect(state.error).toContain(`the repair after the forced stop of ${HUNG} did not end cleanly; the run stops before step 1`);
+        expect(state.attention).toMatchObject({ level: "operator", step: "repair" });
+        expect(state.attention.message).toContain(`(dpkg --configure -a exit ${dpkg}, apt-get -f install exit ${apt}); packages may be half configured — the operator must look at the host`);
+        expect(existsSync(path.join(dir, "step-one"))).toBe(false);
+        const log = readFileSync(path.join(dir, "runs", "job-2", "output.log"), "utf8");
+        expect(log).toContain("OPERATOR: the repair after the forced stop of");
+        // The answer of `status` carries it to the API.
+        expect(status("job-2").state.attention).toMatchObject({ level: "operator", step: "repair" });
+      } finally { release(); }
+    }, 40_000);
+  }
 
   // Zweitprüfung PR #158, B1: a read-only run has no net before it and repairs
   // nothing after it, so it must never end a mutating run mid-way (dpkg).

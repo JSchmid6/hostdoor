@@ -88,6 +88,17 @@ describe("inbox cards", () => {
     expect(bare).toMatchObject({ kind: "hermes-change", title: "Änderung von James", reason: "why", expiresAt: null, expired: true });
   });
 
+  // Zweitprüfung PR #158, H4 (card t_8410686e): the priority-run block only
+  // while the job's current manifest carries force.
+  it("shows the force block only when the current manifest carries force", () => {
+    const forceContext = { readAt: "2026-10-02T11:49:00.000Z", reason: "hängt", stops: null, note: null, active: [] };
+    const forced = { ...hostRunOutput, hostRun: { name: "x", force: { reason: "hängt" } }, forceContext };
+    expect(hermesJobCard(job(forced), NOW, null).force).toMatchObject({ reason: "hängt", active: [] });
+    for (const hostRun of [{ name: "x" }, { name: "x", force: null }, undefined]) {
+      expect(hermesJobCard(job({ ...hostRunOutput, hostRun, forceContext }), NOW, null).force).toBeUndefined();
+    }
+  });
+
   it("gives approvals the TTL as deadline and the retention anomaly no deadline", () => {
     const approval = { id: "a1", jobId: "j1", status: "pending", requestedBy: "u", decidedBy: null, reason: "risky", createdAt: "2026-10-02T11:45:00.000Z", decidedAt: null } as Parameters<typeof approvalCard>[0];
     const card = approvalCard(approval, job({ summary: "Restart Apache. Then check." }, { id: "j1", kind: "execution.plan" }), 30, NOW, null);

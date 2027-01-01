@@ -108,6 +108,7 @@ import {
   classifyHostRunFocus,
   FORCE_STOPS,
   HOST_RUN_HISTORY_HOURS,
+  hostRunFinalAttention,
   hostRunForceRun,
   hostRunHistoryFromJobs,
   hostRunManifestHash,
@@ -2552,7 +2553,10 @@ export async function createApp(options: AppOptions = {}) {
         const current = await hostRunStatus(jobId);
         if (manifest.force) noteForceStop(jobId, current.state);
         if (current.finished) {
-          noteHostRunAttention(jobId, null);
+          // An operator-level attention the run still carries in its result
+          // (a repair that did not end cleanly, a read-only run's dirty dpkg
+          // audit) stays on the job; GET /api/inbox lists it (card t_8410686e).
+          noteHostRunAttention(jobId, hostRunFinalAttention(current.state.attention));
           return hostRunResultText(manifest, current);
         }
         deadline = Math.max(deadline, hostRunDeadline(manifest, Date.now()));
@@ -2786,18 +2790,24 @@ export async function createApp(options: AppOptions = {}) {
     // recordAgentEngine in die Datenbank; ein Aufrufer, der einen älteren
     // output-Stand mitgibt (Freigabe-Pfad, Weiterverfolgen nach Neustart), darf
     // sie nicht überschreiben, sonst verschwände ein NOTBETRIEB des Verifiers.
+    // hostRunAttention ebenso: nur noteHostRunAttention schreibt sie; sonst löschte
+    // der Abschluss eines Laufs (älterer output-Stand) die bleibende operator-Meldung
+    // seines Ergebnisses (Karte t_8410686e).
     // decisionCard (die Lesehilfe für Jochen) geht bei jedem Update verloren, auch
     // aus einem mitgegebenen älteren output-Stand: Sie gehört zu genau einem
     // Prüfstand, explainForOperator schreibt sie für den neuen Stand neu
     // (Zweitprüfung t_b73103ef B1: sonst trug eine Neuplanung die alte Karte weiter).
     // syntaxCheck/planPreview/planReview (nur mit COCKPIT_PLAN_REVIEW=on) gehören
     // zum Manifest des Jobs und bleiben über alle späteren Stände sichtbar.
-    // forceContext/hostRunForceStop/hostRunStoppedBy: der Vorrang-Lauf (force,
-    // Karte t_2f6931f2) — was beim Bestellen lief, was er beendete, und am
-    // beendeten Job, wer ihn beendete.
-    const carried = Object.fromEntries(["request", "restarts", "executionStartedAt", "hostRunQueue", "syntaxCheck", "planPreview", "planReview", "forceContext", "hostRunForceStop", "hostRunStoppedBy"].filter((key) => key in previous).map((key) => [key, previous[key]]));
-    const engines = Object.fromEntries(["agentEngine", "notbetrieb"].filter((key) => key in previous).map((key) => [key, previous[key]]));
-    const { agentEngine: _staleEngine, notbetrieb: _staleNotbetrieb, decisionCard: _staleCard, ...fresh } = extra;
+    // hostRunForceStop/hostRunStoppedBy: der Vorrang-Lauf (force, Karte
+    // t_2f6931f2) — was er beendete, und am beendeten Job, wer ihn beendete.
+    // forceContext wird NICHT mitgetragen: Er gehört zum Manifest des Prüfstands
+    // und kommt nur mit ihm (forceRecord bzw. der gespeicherte output-Stand).
+    // Eine Neuplanung ohne force trägt so keinen alten Vorrang-Block weiter
+    // (Zweitprüfung PR #158, H4, Karte t_8410686e).
+    const carried = Object.fromEntries(["request", "restarts", "executionStartedAt", "hostRunQueue", "syntaxCheck", "planPreview", "planReview", "hostRunForceStop", "hostRunStoppedBy"].filter((key) => key in previous).map((key) => [key, previous[key]]));
+    const engines = Object.fromEntries(["agentEngine", "notbetrieb", "hostRunAttention"].filter((key) => key in previous).map((key) => [key, previous[key]]));
+    const { agentEngine: _staleEngine, notbetrieb: _staleNotbetrieb, hostRunAttention: _staleAttention, decisionCard: _staleCard, ...fresh } = extra;
     const output: Record<string, unknown> = { ...carried, ...fresh, ...engines, explanation: detail };
     const updated = database.updateJob(jobId, {
       status,
@@ -5102,8 +5112,12 @@ Follow these rules:
       .map((audit) => ({ jobId: audit.targetId, requestedAt: audit.createdAt, intent: String(audit.details.intent ?? ""), note: audit.details.note ?? null }));
     // Host runs whose uninterruptible step runs past its limit ("overrun") or
     // past the hard cap ("operator"): nothing to decide, but the operator must
-    // know — the step is never ended. James forwards these.
-    const attention = database.listJobsByStatus("hermes-change", "running")
+    // know — the step is never ended. James forwards these. A finished run
+    // keeps only an operator-level attention of its result (hostRunFinalAttention),
+    // listed for seven days like reviewFindings.
+    const attention = (["running", "completed", "failed_execution", "failed_verification"] as const)
+      .flatMap((status) => database.listJobsByStatus("hermes-change", status))
+      .filter((job) => job.status === "running" || Date.parse(job.updatedAt) >= now - 7 * 24 * 3_600_000)
       .filter((job) => visible(job.id) && job.output?.hostRunAttention && typeof job.output.hostRunAttention === "object")
       .map((job) => ({ jobId: job.id, intent: String((job.output?.explanation as Record<string, unknown> | undefined)?.intent ?? ""), ...(job.output?.hostRunAttention as Record<string, unknown>) }));
     // A real review finding over a plan that was blocked anyway (prerequisite

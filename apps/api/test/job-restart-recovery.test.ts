@@ -176,6 +176,30 @@ describe("Hermes jobs across an API restart", () => {
     expect(flow.executorCalls.some((call) => call.payload.action === "host.run")).toBe(false);
   });
 
+  // Zweitprüfung PR #158, H4 (card t_8410686e): the interrupted attempt was a
+  // priority run (force); the new plan has no force. Its forceContext must not
+  // be carried over to the new plan, the card or the explainer.
+  it("drops the force context of the interrupted attempt when the new plan has no force", async () => {
+    let jobId = "";
+    const flow = await restart((db, { sessionId }) => {
+      jobId = db.createJob({
+        sessionId, kind: "runbook", subjectId: "hermes-change", status: "running", requiresApproval: false,
+        output: {
+          explanation: { phase: "reviewing", intent: changeIntent, reason: "reviewing" }, request: { ...changeRequest, execute: false },
+          plan: "## stale plan with force", proposalPath: "/nonexistent/old.md",
+          hostRun: { ...hostRun, force: { reason: "an old run hangs" } },
+          forceContext: { readAt: "2026-12-31T09:00:00.000Z", reason: "an old run hangs", stops: null, note: null, active: [] },
+        },
+      }).id;
+    });
+    const job = await flow.settled(jobId);
+
+    expect(job.status).toBe("completed");
+    expect(job.output?.plan).toBe(plan);
+    expect((job.output?.hostRun as Record<string, unknown>).force).toBeUndefined();
+    expect(job.output?.forceContext).toBeUndefined();
+  });
+
   it("researches again for a research job that was planning", async () => {
     let jobId = "";
     const flow = await restart((db, { sessionId }) => {

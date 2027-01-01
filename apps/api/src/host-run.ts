@@ -1394,6 +1394,21 @@ export function parseHostRunStatus(raw: string): HostRunStatus {
   };
 }
 
+// What of the helper's `attention` stays on a finished job: only the operator
+// level (a repair that did not end cleanly, a read-only run's dirty dpkg
+// audit — the helper's own sentences, no raw tool output), one line, redacted.
+// An overrun of a step that ended is history and is dropped (card t_8410686e).
+export function hostRunFinalAttention(value: unknown): Record<string, unknown> | null {
+  const attention = value && typeof value === "object" ? value as Record<string, unknown> : null;
+  if (attention?.level !== "operator" || typeof attention.message !== "string") return null;
+  const message = redactSecrets(attention.message).replace(/\s+/g, " ").trim().slice(0, 500);
+  return {
+    level: "operator", step: typeof attention.step === "string" || typeof attention.step === "number" ? attention.step : null,
+    name: typeof attention.name === "string" ? attention.name.slice(0, 200) : null,
+    since: typeof attention.since === "string" ? attention.since : null, message, final: true,
+  };
+}
+
 // Only the helper's own run directory is named as evidence, never a path the answer makes up.
 const HOST_RUN_LOG_PATH = /^\/var\/lib\/wireguard-ops-cockpit\/host-runs\/[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}\/output\.log$/;
 

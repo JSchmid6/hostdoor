@@ -123,6 +123,9 @@ export function jobFindings(output: Record<string, unknown>): InboxFinding[] {
 /** Der Zustand der aktiven Läufe beim Bestellen eines Vorrang-Laufs, für die Karte. */
 export function jobForce(output: Record<string, unknown>): InboxForce | null {
   if (!output.forceContext || typeof output.forceContext !== "object") return null;
+  // Nur, wenn das aktuelle Manifest des Jobs force trägt: ein Kontext aus einem
+  // früheren Prüfstand ist kein Vorrang-Block (Zweitprüfung PR #158, H4).
+  if (!str(record(record(output.hostRun).force).reason)) return null;
   const context = record(output.forceContext);
   const orNull = (value: unknown, limit: number) => (str(value) ? clip(str(value), limit) : null);
   return {
